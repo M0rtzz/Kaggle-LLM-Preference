@@ -1,0 +1,271 @@
+"""
+二分类+置信度建模的损失函数。
+
+核心设计理念：
+1. 非平局样本：加权二分类损失（置信度越高，错误惩罚越大）
+2. 平局样本：正则化损失（鼓励低置信度 + 分数接近0）
+"""
+
+from __future__ import annotations
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+class BinaryRankingLoss(nn.Module):
+    """
+    二分类排序损失 + 不确定性正则化。
+
+    损失组成：
+    ℒ = ℒ_ranking + λ₁·ℒ_tie_confidence + λ₂·ℒ_tie_score
+
+    其中：
+    - ℒ_ranking: 非平局样本的加权二分类损失
+    - ℒ_tie_confidence: 平局样本的置信度正则（鼓励低confidence）
+    - ℒ_tie_score: 平局样本的分数正则（鼓励|score|接近0）
+    """
+
+    def __init__(
+        self,
+        tie_confidence_weight: float = 1.0,
+        tie_score_weight: float = 0.5,
+        confidence_weighting: bool = True,
+        min_confidence_weight: float = 0.1,
+    ) -> None:
+        """
+        参数:
+            tie_confidence_weight: 平局置信度正则权重（λ₁）
+            tie_score_weight: 平局分数正则权重（λ₂）
+            confidence_weighting: 是否用置信度加权非平局损失
+            min_confidence_weight: 置信度权重下限（避免完全忽略低置信样本）
+        """
+        super().__init__()
+        self.tie_confidence_weight = tie_confidence_weight
+        self.tie_score_weight = tie_score_weight
+        self.confidence_weighting = confidence_weighting
+        self.min_confidence_weight = min_confidence_weight
+
+    def forward(
+        self,
+        score: torch.Tensor,
+        confidence: torch.Tensor,
+        label: torch.Tensor
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        """
+        计算损失。
+
+        参数:
+            score: [B, 1] or [B]，偏好分数
+            confidence: [B, 1] or [B]，置信度 ∈ [0,1]
+            label: [B]，真实标签（0=A赢，1=B赢，2=平局）
+
+        返回:
+            loss: 标量总损失
+            metrics: 损失组件字典（用于日志）
+        """
+        score = score.squeeze()
+        confidence = confidence.squeeze()
+
+        device = score.device
+        metrics = {}
+
+        # ========== 1. 非平局样本：加权二分类损失 + 置信度鼓励 ==========
+        non_tie_mask = (label != 2)
+        ranking_loss = torch.tensor(0.0, device=device)
+
+        if non_tie_mask.any():
+            # 将0/1标签转为二分类目标
+            # label=0 (A赢) → target=1 (score应该>0)
+            # label=1 (B赢) → target=0 (score应该<0)
+            y_binary = (label[non_tie_mask] == 0).float()
+
+            s = score[non_tie_mask]
+            c = confidence[non_tie_mask]
+
+            # BCE loss with logits
+            bce = F.binary_cross_entropy_with_logits(s, y_binary, reduction='none')
+
+            if self.confidence_weighting:
+                # 置信度越高，错误惩罚越大
+                # 权重范围：[min_weight, 1.0]，由confidence线性插值
+                weight = self.min_confidence_weight + (1.0 - self.min_confidence_weight) * c
+                ranking_loss = (weight * bce).mean()
+            else:
+                ranking_loss = bce.mean()
+
+            # 🔥 关键修复：强烈鼓励非平局样本的高置信度
+            # 使用二元交叉熵：BCE(conf, target=1)
+            # 理想情况：非平局样本的confidence → 1
+            confidence_target = torch.ones_like(c)
+            confidence_bce = F.binary_cross_entropy(c.clamp(min=1e-7, max=1-1e-7), confidence_target)
+            ranking_loss = ranking_loss + 1.0 * confidence_bce  # 增大权重到1.0
+
+            metrics['ranking_loss'] = ranking_loss.item()
+            metrics['non_tie_confidence_mean'] = c.mean().item()
+        else:
+            metrics['ranking_loss'] = 0.0
+            metrics['non_tie_confidence_mean'] = 0.0
+
+        # ========== 2. 平局样本：置信度正则化 ==========
+        tie_mask = (label == 2)
+        tie_conf_loss = torch.tensor(0.0, device=device)
+
+        if tie_mask.any():
+            c_tie = confidence[tie_mask]
+
+            # 鼓励低置信度：直接惩罚confidence值
+            # 理想情况：平局样本的confidence → 0
+            tie_conf_loss = c_tie.mean()
+
+            metrics['tie_confidence_loss'] = tie_conf_loss.item()
+            metrics['tie_confidence_mean'] = c_tie.mean().item()
+        else:
+            metrics['tie_confidence_loss'] = 0.0
+            metrics['tie_confidence_mean'] = 0.0
+
+        # ========== 3. 平局样本：分数正则化 ==========
+        tie_score_loss = torch.tensor(0.0, device=device)
+
+        if tie_mask.any():
+            s_tie = score[tie_mask]
+
+            # 鼓励分数接近0：平局意味着A和B难分伯仲
+            # 理想情况：平局样本的|score| → 0
+            tie_score_loss = s_tie.pow(2).mean()
+
+            metrics['tie_score_loss'] = tie_score_loss.item()
+            metrics['tie_score_abs_mean'] = s_tie.abs().mean().item()
+        else:
+            metrics['tie_score_loss'] = 0.0
+            metrics['tie_score_abs_mean'] = 0.0
+
+        # ========== 4. 总损失 ==========
+        total_loss = (
+            ranking_loss
+            + self.tie_confidence_weight * tie_conf_loss
+            + self.tie_score_weight * tie_score_loss
+        )
+
+        metrics['total_loss'] = total_loss.item()
+
+        return total_loss, metrics
+
+
+class FocalBinaryRankingLoss(BinaryRankingLoss):
+    """
+    Focal Loss变种：对困难样本（预测错误）施加更大惩罚。
+
+    适用场景：
+    - 数据存在噪声标注
+    - 简单样本过多导致模型过拟合
+    """
+
+    def __init__(
+        self,
+        gamma: float = 2.0,
+        tie_confidence_weight: float = 1.0,
+        tie_score_weight: float = 0.5,
+        confidence_weighting: bool = True,
+        min_confidence_weight: float = 0.1,
+    ) -> None:
+        """
+        参数:
+            gamma: Focal调制系数（越大越关注困难样本）
+            其他参数同父类
+        """
+        super().__init__(
+            tie_confidence_weight=tie_confidence_weight,
+            tie_score_weight=tie_score_weight,
+            confidence_weighting=confidence_weighting,
+            min_confidence_weight=min_confidence_weight,
+        )
+        self.gamma = gamma
+
+    def forward(
+        self,
+        score: torch.Tensor,
+        confidence: torch.Tensor,
+        label: torch.Tensor
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        """
+        前向传播（Focal Loss版本）。
+        """
+        score = score.squeeze()
+        confidence = confidence.squeeze()
+
+        device = score.device
+        metrics = {}
+
+        # ========== 1. 非平局样本：Focal二分类损失 + 置信度鼓励 ==========
+        non_tie_mask = (label != 2)
+        ranking_loss = torch.tensor(0.0, device=device)
+
+        if non_tie_mask.any():
+            y_binary = (label[non_tie_mask] == 0).float()
+            s = score[non_tie_mask]
+            c = confidence[non_tie_mask]
+
+            # 计算BCE
+            bce = F.binary_cross_entropy_with_logits(s, y_binary, reduction='none')
+
+            # Focal调制：(1 - p_t)^gamma
+            # p_t是模型对正确类别的预测概率
+            prob = torch.sigmoid(s)
+            p_t = torch.where(y_binary == 1, prob, 1 - prob)
+            focal_weight = (1 - p_t).pow(self.gamma)
+
+            # 结合置信度权重
+            if self.confidence_weighting:
+                conf_weight = self.min_confidence_weight + (1.0 - self.min_confidence_weight) * c
+                total_weight = focal_weight * conf_weight
+            else:
+                total_weight = focal_weight
+
+            ranking_loss = (total_weight * bce).mean()
+
+            # 🔥 关键修复：强烈鼓励非平局样本的高置信度
+            confidence_target = torch.ones_like(c)
+            confidence_bce = F.binary_cross_entropy(c.clamp(min=1e-7, max=1-1e-7), confidence_target)
+            ranking_loss = ranking_loss + 1.0 * confidence_bce
+
+            metrics['ranking_loss'] = ranking_loss.item()
+            metrics['non_tie_confidence_mean'] = c.mean().item()
+            metrics['focal_weight_mean'] = focal_weight.mean().item()
+        else:
+            metrics['ranking_loss'] = 0.0
+            metrics['non_tie_confidence_mean'] = 0.0
+            metrics['focal_weight_mean'] = 0.0
+
+        # ========== 2-3. 平局损失（同父类） ==========
+        tie_mask = (label == 2)
+        tie_conf_loss = torch.tensor(0.0, device=device)
+        tie_score_loss = torch.tensor(0.0, device=device)
+
+        if tie_mask.any():
+            c_tie = confidence[tie_mask]
+            s_tie = score[tie_mask]
+
+            tie_conf_loss = c_tie.mean()
+            tie_score_loss = s_tie.pow(2).mean()
+
+            metrics['tie_confidence_loss'] = tie_conf_loss.item()
+            metrics['tie_confidence_mean'] = c_tie.mean().item()
+            metrics['tie_score_loss'] = tie_score_loss.item()
+            metrics['tie_score_abs_mean'] = s_tie.abs().mean().item()
+        else:
+            metrics['tie_confidence_loss'] = 0.0
+            metrics['tie_confidence_mean'] = 0.0
+            metrics['tie_score_loss'] = 0.0
+            metrics['tie_score_abs_mean'] = 0.0
+
+        # ========== 4. 总损失 ==========
+        total_loss = (
+            ranking_loss
+            + self.tie_confidence_weight * tie_conf_loss
+            + self.tie_score_weight * tie_score_loss
+        )
+
+        metrics['total_loss'] = total_loss.item()
+
+        return total_loss, metrics

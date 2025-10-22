@@ -1,5 +1,10 @@
 """
-使用离线嵌入训练轻量交互排序器的三分类模型。
+使用二分类+置信度建模训练排序器。
+
+架构改进：
+- 从三分类改为二分类+不确定性建模
+- 平局通过低置信度推断，而非独立类别
+- 训练更稳定，数学语义更清晰
 """
 
 from __future__ import annotations
@@ -10,106 +15,27 @@ import math
 import random
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, List, Sequence, Tuple
+from typing import Sequence, Tuple
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 from torch.nn.utils import clip_grad_norm_
 
+# 导入新的模型和损失函数
+from models import BinaryRankerWithUncertainty, predict_with_threshold
+from losses import BinaryRankingLoss, FocalBinaryRankingLoss
+
 
 def set_seed(seed: int) -> None:
-    """
-    设定随机种子，确保训练过程可复现。
-    """
+    """设定随机种子，确保训练过程可复现。"""
     random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
 
 
-def build_features(v1: torch.Tensor, v2: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-    """
-    基于两条嵌入向量构造差分特征。
-
-    参数:
-        v1: 张量 [B, d]
-        v2: 张量 [B, d]
-    返回:
-        x: 拼接后的特征 [B, 3d]
-        delta: 差分向量 [B, d]
-    """
-    delta = v1 - v2
-    abs_delta = delta.abs()
-    hadamard = v1 * v2
-    x = torch.cat([delta, abs_delta, hadamard], dim=-1)
-    return x, delta
-
-
-class LightInteractionRanker(nn.Module):
-    """
-    轻量双线性交互头，结合差分特征生成主评分。
-    """
-
-    def __init__(self, d: int, low_rank: int = 128, mlp_hidden: int = 256, normalize_inputs: bool = False, dropout: float = 0.0) -> None:
-        super().__init__()
-        # 是否对输入向量做 L2 归一化（有助于稳定双线性打分的尺度）
-        self.normalize_inputs = normalize_inputs
-        self.u_proj = nn.Linear(d, low_rank, bias=False)
-        self.v_proj = nn.Linear(d, low_rank, bias=False)
-        feature_dim = 3 * d
-        self.feature_norm = nn.LayerNorm(feature_dim)
-        self.mlp = nn.Sequential(
-            nn.Linear(feature_dim, mlp_hidden),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(mlp_hidden, 1),
-        )
-        self.alpha = nn.Parameter(torch.tensor(1.0))
-        self.beta = nn.Parameter(torch.tensor(1.0))
-        self.bias0 = nn.Parameter(torch.tensor(0.0))
-        self.bilinear_scale = 1.0 / math.sqrt(max(low_rank, 1))
-
-    def forward(self, v1: torch.Tensor, v2: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        # 可选输入归一化，降低向量范数差异带来的训练不稳定
-        if self.normalize_inputs:
-            v1 = F.normalize(v1, dim=-1)
-            v2 = F.normalize(v2, dim=-1)
-        h1 = self.u_proj(v1)
-        h2 = self.v_proj(v2)
-        score_bilinear = (h1 * h2).sum(dim=-1, keepdim=True) * self.bilinear_scale
-        features, _ = build_features(v1, v2)
-        features = self.feature_norm(features)
-        score_feat = self.mlp(features)
-        score = self.alpha * score_bilinear + self.beta * score_feat + self.bias0
-        return score, score_bilinear, score_feat
-
-
-class TernaryHead(nn.Module):
-    """
-    基于主评分扩展平局 logit，输出三分类 logits。
-    """
-
-    def __init__(self, d: int, tie_hidden: int = 256, dropout: float = 0.0) -> None:
-        super().__init__()
-        self.tie_head = nn.Sequential(
-            nn.Linear(3 * d, tie_hidden),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(tie_hidden, 1),
-        )
-
-    def forward(self, v1: torch.Tensor, v2: torch.Tensor, score: torch.Tensor) -> torch.Tensor:
-        features, _ = build_features(v1, v2)
-        tie_logit = self.tie_head(features)
-        logits = torch.cat([score, -score, tie_logit], dim=-1)
-        return logits
-
-
 class EmbeddingDataset(Dataset):
-    """
-    封装嵌入 CSV 的数据集，输出 (embedding_a, embedding_b, label)。
-    """
+    """封装嵌入CSV的数据集，输出 (embedding_a, embedding_b, label)。"""
 
     def __init__(self, rows: Sequence[Tuple[torch.Tensor, torch.Tensor, int]]) -> None:
         self.rows = list(rows)
@@ -123,44 +49,74 @@ class EmbeddingDataset(Dataset):
 
 @dataclass
 class BatchStat:
-    """
-    用于聚合批次统计信息，便于打印中间结果。
-    """
+    """用于聚合批次统计信息。"""
 
     total_loss: float = 0.0
     total_correct: int = 0
     total_samples: int = 0
-    total_scores: float = 0.0
-    total_bilinear: float = 0.0
-    total_feat: float = 0.0
+    # 损失组件统计
+    total_ranking_loss: float = 0.0
+    total_tie_conf_loss: float = 0.0
+    total_tie_score_loss: float = 0.0
+    # 置信度统计
+    total_non_tie_conf: float = 0.0
+    total_tie_conf: float = 0.0
+    non_tie_count: int = 0
+    tie_count: int = 0
 
-    def update(self, loss: float, correct: int, batch_size: int, score: torch.Tensor, score_bilinear: torch.Tensor, score_feat: torch.Tensor) -> None:
+    def update(
+        self,
+        loss: float,
+        correct: int,
+        batch_size: int,
+        metrics: dict[str, float]
+    ) -> None:
+        """更新统计量。"""
         self.total_loss += loss * batch_size
         self.total_correct += correct
         self.total_samples += batch_size
-        self.total_scores += score.mean().item() * batch_size
-        self.total_bilinear += score_bilinear.mean().item() * batch_size
-        self.total_feat += score_feat.mean().item() * batch_size
 
-    def summarize(self) -> Tuple[float, float, float, float, float]:
-        mean_loss = self.total_loss / max(self.total_samples, 1)
-        accuracy = self.total_correct / max(self.total_samples, 1)
-        mean_score = self.total_scores / max(self.total_samples, 1)
-        mean_bilin = self.total_bilinear / max(self.total_samples, 1)
-        mean_feat = self.total_feat / max(self.total_samples, 1)
-        return mean_loss, accuracy, mean_score, mean_bilin, mean_feat
+        # 损失组件
+        self.total_ranking_loss += metrics.get('ranking_loss', 0.0) * batch_size
+        self.total_tie_conf_loss += metrics.get('tie_confidence_loss', 0.0) * batch_size
+        self.total_tie_score_loss += metrics.get('tie_score_loss', 0.0) * batch_size
+
+        # 置信度统计
+        if 'non_tie_confidence_mean' in metrics:
+            self.total_non_tie_conf += metrics['non_tie_confidence_mean'] * batch_size
+            self.non_tie_count += batch_size
+        if 'tie_confidence_mean' in metrics:
+            self.total_tie_conf += metrics['tie_confidence_mean'] * batch_size
+            self.tie_count += batch_size
+
+    def summarize(self) -> dict[str, float]:
+        """返回聚合后的指标。"""
+        n = max(self.total_samples, 1)
+        return {
+            'loss': self.total_loss / n,
+            'acc': self.total_correct / n,
+            'ranking_loss': self.total_ranking_loss / n,
+            'tie_conf_loss': self.total_tie_conf_loss / n,
+            'tie_score_loss': self.total_tie_score_loss / n,
+            'non_tie_conf': self.total_non_tie_conf / max(self.non_tie_count, 1),
+            'tie_conf': self.total_tie_conf / max(self.tie_count, 1),
+        }
 
 
-def read_embedding_csv(path: Path, limit: int | None = None) -> List[Tuple[torch.Tensor, torch.Tensor, int]]:
-    """
-    从嵌入 CSV 读取数据，返回张量及标签列表。
-    """
-    rows: List[Tuple[torch.Tensor, torch.Tensor, int]] = []
+def read_embedding_csv(path: Path, limit: int | None = None) -> list[Tuple[torch.Tensor, torch.Tensor, int]]:
+    """从嵌入CSV读取数据，返回张量及标签列表。"""
+    rows: list[Tuple[torch.Tensor, torch.Tensor, int]] = []
     with path.open("r", newline="") as f:
         reader = csv.DictReader(f)
         for i, row in enumerate(reader):
-            embedding_a = torch.tensor(list(map(float, row["embedding_a"].split())), dtype=torch.float32)
-            embedding_b = torch.tensor(list(map(float, row["embedding_b"].split())), dtype=torch.float32)
+            embedding_a = torch.tensor(
+                list(map(float, row["embedding_a"].split())),
+                dtype=torch.float32
+            )
+            embedding_b = torch.tensor(
+                list(map(float, row["embedding_b"].split())),
+                dtype=torch.float32
+            )
             label = determine_label(row)
             rows.append((embedding_a, embedding_b, label))
             if limit is not None and len(rows) >= limit:
@@ -170,7 +126,12 @@ def read_embedding_csv(path: Path, limit: int | None = None) -> List[Tuple[torch
 
 def determine_label(row: dict) -> int:
     """
-    根据 CSV 行中的胜负标记确定三分类标签。
+    根据CSV行中的胜负标记确定三分类标签。
+
+    返回:
+        0: A赢
+        1: B赢
+        2: 平局
     """
     a_flag = int(row["winner_model_a"])
     b_flag = int(row["winner_model_b"])
@@ -185,16 +146,21 @@ def determine_label(row: dict) -> int:
     return 2
 
 
-def split_dataset(rows: Sequence[Tuple[torch.Tensor, torch.Tensor, int]], test_ratio: float, seed: int) -> Tuple[EmbeddingDataset, EmbeddingDataset]:
-    """
-    将数据按比例划分为训练集与验证集。
-    """
+def split_dataset(
+    rows: Sequence[Tuple[torch.Tensor, torch.Tensor, int]],
+    test_ratio: float,
+    seed: int
+) -> Tuple[EmbeddingDataset, EmbeddingDataset]:
+    """按类别分层划分训练集和验证集。"""
     rng = random.Random(seed)
-    buckets: dict[int, List[Tuple[torch.Tensor, torch.Tensor, int]]] = {0: [], 1: [], 2: []}
+    buckets: dict[int, list[Tuple[torch.Tensor, torch.Tensor, int]]] = {0: [], 1: [], 2: []}
+
     for row in rows:
         buckets[row[2]].append(row)
-    train_rows: List[Tuple[torch.Tensor, torch.Tensor, int]] = []
-    valid_rows: List[Tuple[torch.Tensor, torch.Tensor, int]] = []
+
+    train_rows: list[Tuple[torch.Tensor, torch.Tensor, int]] = []
+    valid_rows: list[Tuple[torch.Tensor, torch.Tensor, int]] = []
+
     for label, items in buckets.items():
         if not items:
             continue
@@ -204,19 +170,18 @@ def split_dataset(rows: Sequence[Tuple[torch.Tensor, torch.Tensor, int]], test_r
             train_rows.extend(items[:pivot])
             valid_rows.extend(items[pivot:])
         elif pivot <= 0:
-            # 样本极少时全部进入验证集以避免空验证
             valid_rows.extend(items)
         else:
             train_rows.extend(items)
+
     rng.shuffle(train_rows)
     rng.shuffle(valid_rows)
+
     return EmbeddingDataset(train_rows), EmbeddingDataset(valid_rows)
 
 
-def collate_batch(batch: Iterable[Tuple[torch.Tensor, torch.Tensor, int]]) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """
-    将样本打包成批次张量。
-    """
+def collate_batch(batch) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """将样本打包成批次张量。"""
     a_list, b_list, label_list = zip(*batch)
     v1 = torch.stack(a_list)
     v2 = torch.stack(b_list)
@@ -225,316 +190,350 @@ def collate_batch(batch: Iterable[Tuple[torch.Tensor, torch.Tensor, int]]) -> Tu
 
 
 def train_one_epoch(
-    model: LightInteractionRanker,
-    head: TernaryHead,
+    model: BinaryRankerWithUncertainty,
+    criterion: nn.Module,
     loader: DataLoader,
     optimizer: torch.optim.Optimizer,
     device: torch.device,
     epoch: int,
+    confidence_threshold: float,
     log_interval: int = 20,
-    class_weights: torch.Tensor | None = None,
     grad_clip: float | None = None,
     random_swap_p: float = 0.0,
-    label_smoothing: float = 0.0,
-    aux_weight: float = 0.0,
-    tie_mse_weight: float = 0.5,
 ) -> BatchStat:
-    """
-    训练单个 epoch，并打印阶段性统计。
-    """
+    """训练单个epoch。"""
     model.train()
-    head.train()
     stat = BatchStat()
-    if class_weights is not None:
-        class_weights = class_weights.to(device)
-    params = list(model.parameters()) + list(head.parameters())
+
     for step, (v1, v2, labels) in enumerate(loader, start=1):
         v1 = v1.to(device)
         v2 = v2.to(device)
         labels = labels.to(device)
-        # 随机 A/B 对调增强：缓解位置偏置，并稳定 [s, -s] 的对称性
-        if random_swap_p and random_swap_p > 0.0:
+
+        # 随机A/B对调增强
+        if random_swap_p > 0:
             swap_mask = (torch.rand_like(labels.float()) < random_swap_p)
             if swap_mask.any():
-                v1_sw = v1.clone()
-                v2_sw = v2.clone()
-                v1[swap_mask] = v2_sw[swap_mask]
-                v2[swap_mask] = v1_sw[swap_mask]
-                # 非平局样本标签 0/1 互换；平局(2)保持不变
+                v1_tmp = v1.clone()
+                v1[swap_mask] = v2[swap_mask]
+                v2[swap_mask] = v1_tmp[swap_mask]
+
+                # 非平局标签互换
                 flip_mask = swap_mask & (labels != 2)
                 labels[flip_mask] = 1 - labels[flip_mask]
+
         optimizer.zero_grad()
-        score, score_bilinear, score_feat = model(v1, v2)
-        logits = head(v1, v2, score)
-        ce = F.cross_entropy(
-            logits,
-            labels,
-            weight=class_weights,
-            label_smoothing=float(label_smoothing) if label_smoothing and label_smoothing > 0.0 else 0.0,
-        )
-        # 可选辅助对比损失：
-        # - 非平局(0/1)：Logistic(-y*s)，推动分数朝正确方向增大间隔
-        # - 平局(2)：MSE(s≈0)，鼓励接近零分数
-        aux = torch.tensor(0.0, device=device)
-        if aux_weight and aux_weight > 0.0:
-            s = score.squeeze(-1)
-            non_tie = (labels != 2)
-            if non_tie.any():
-                y = torch.where(labels == 0, torch.ones_like(s), -torch.ones_like(s))
-                y = y[non_tie]
-                s_nt = s[non_tie]
-                pair_loss = F.softplus(-y * s_nt).mean()
-                aux = aux + pair_loss
-            tie_mask = (labels == 2)
-            if tie_mask.any():
-                s_tie = s[tie_mask]
-                aux = aux + tie_mse_weight * (s_tie.pow(2).mean())
-        loss = ce + aux_weight * aux
+
+        # 前向传播
+        score, confidence, _ = model(v1, v2)
+
+        # 计算损失
+        loss, metrics = criterion(score, confidence, labels)
+
+        # 反向传播
         loss.backward()
+
         if grad_clip and grad_clip > 0:
-            clip_grad_norm_(params, grad_clip)
+            clip_grad_norm_(model.parameters(), grad_clip)
+
         optimizer.step()
+
+        # 计算准确率
         with torch.no_grad():
-            pred = logits.argmax(dim=-1)
+            pred = predict_with_threshold(score, confidence, confidence_threshold)
             correct = (pred == labels).sum().item()
-            stat.update(loss.item(), correct, labels.size(0), score, score_bilinear, score_feat)
+            stat.update(loss.item(), correct, labels.size(0), metrics)
+
+        # 日志输出
         if step % log_interval == 0 or step == 1:
-            probs = F.softmax(logits, dim=-1)[:3]
-            print(f"[Epoch {epoch:02d} Step {step:04d}] loss={loss.item():.4f} acc={correct / labels.size(0):.3f}")
-            print("  样例概率:", probs.detach().cpu().numpy())
+            pred_sample = pred[:3].cpu().tolist()
+            label_sample = labels[:3].cpu().tolist()
+            conf_sample = confidence[:3].squeeze().cpu().tolist()
+            score_sample = score[:3].squeeze().cpu().tolist()
+
+            print(f"[Epoch {epoch:02d} Step {step:04d}] "
+                  f"loss={loss.item():.4f} acc={correct / labels.size(0):.3f}")
+            print(f"  样例: pred={pred_sample}, true={label_sample}")
+            print(f"  置信度={[f'{c:.3f}' for c in (conf_sample if isinstance(conf_sample, list) else [conf_sample])]}, "
+                  f"分数={[f'{s:.3f}' for s in (score_sample if isinstance(score_sample, list) else [score_sample])]}")
+
     return stat
 
 
 @torch.no_grad()
-def evaluate(model: LightInteractionRanker, head: TernaryHead, loader: DataLoader, device: torch.device, epoch: int, label_smoothing: float = 0.0) -> BatchStat:
-    """
-    在验证集上评估，返回统计指标并输出混淆样例。
-    """
+def evaluate(
+    model: BinaryRankerWithUncertainty,
+    criterion: nn.Module,
+    loader: DataLoader,
+    device: torch.device,
+    epoch: int,
+    confidence_threshold: float,
+) -> BatchStat:
+    """在验证集上评估。"""
     model.eval()
-    head.eval()
     stat = BatchStat()
-    # 混淆矩阵需与索引张量在同一设备，避免 CUDA 索引报错
+
+    # 混淆矩阵：3×3（0=A赢，1=B赢，2=平局）
     confusion = torch.zeros(3, 3, dtype=torch.long, device=device)
-    sample_log = []
+
     for v1, v2, labels in loader:
         v1 = v1.to(device)
         v2 = v2.to(device)
         labels = labels.to(device)
-        score, score_bilinear, score_feat = model(v1, v2)
-        logits = head(v1, v2, score)
-        loss = F.cross_entropy(
-            logits,
-            labels,
-            label_smoothing=float(label_smoothing) if label_smoothing and label_smoothing > 0.0 else 0.0,
-        )
-        pred = logits.argmax(dim=-1)
-        stat.update(loss.item(), (pred == labels).sum().item(), labels.size(0), score, score_bilinear, score_feat)
-        # 确保索引与目标张量位于同一设备
+
+        # 前向传播
+        score, confidence, _ = model(v1, v2)
+
+        # 计算损失
+        loss, metrics = criterion(score, confidence, labels)
+
+        # 预测
+        pred = predict_with_threshold(score, confidence, confidence_threshold)
+
+        # 统计
+        stat.update(loss.item(), (pred == labels).sum().item(), labels.size(0), metrics)
+
+        # 混淆矩阵
         for t, p in zip(labels, pred):
             confusion[t.long(), p.long()] += 1
-        if len(sample_log) < 3:
-            prob = F.softmax(logits, dim=-1)
-            sample_log.append((labels[0].item(), prob[0].cpu().tolist()))
-    mean_loss, accuracy, _, _, _ = stat.summarize()
-    print(f"[Eval  {epoch:02d}] loss={mean_loss:.4f} acc={accuracy:.3f}")
-    print("  验证集混淆矩阵(行=真实,列=预测):")
-    confusion_cpu = confusion.detach().cpu()
+
+    # 输出评估结果
+    summary = stat.summarize()
+    print(f"\n[Eval  {epoch:02d}] loss={summary['loss']:.4f} acc={summary['acc']:.3f}")
+    print(f"  非平局置信度均值: {summary['non_tie_conf']:.3f}")
+    print(f"  平局置信度均值: {summary['tie_conf']:.3f}")
+
+    # 混淆矩阵
+    print("  混淆矩阵(行=真实,列=预测):")
+    confusion_cpu = confusion.cpu()
     print(confusion_cpu.numpy())
+
+    # 各类别召回率
     recalls = confusion_cpu.diag().float() / confusion_cpu.sum(dim=1).clamp_min(1).float()
-    print("  类别召回:", recalls.tolist())
-    print("  样例概率输出:", sample_log)
+    print(f"  类别召回: A赢={recalls[0]:.3f}, B赢={recalls[1]:.3f}, 平局={recalls[2]:.3f}")
+
     return stat
 
 
 def run_training(args: argparse.Namespace) -> None:
-    """
-    主训练入口：读取数据、划分、训练并评估。
-    """
+    """主训练入口。"""
     device = torch.device(args.device if args.device else ("cuda" if torch.cuda.is_available() else "cpu"))
     set_seed(args.seed)
+
+    # 读取数据
     csv_path = Path(args.input).resolve()
     if not csv_path.exists():
         raise FileNotFoundError(f"未找到输入文件: {csv_path}")
+
     limit = args.toy_samples if args.toy_samples else None
     rows = read_embedding_csv(csv_path, limit=limit)
     if not rows:
         raise RuntimeError("输入数据为空，无法训练。")
+
+    # 统计标签分布
     label_counts = [0, 0, 0]
     for _, _, label in rows:
         label_counts[label] += 1
+
     dim = rows[0][0].numel()
     print(f"加载样本 {len(rows)} 条，嵌入维度 {dim}。使用设备: {device}")
-    print(f"标签计数: {label_counts}")
+    print(f"标签计数: A赢={label_counts[0]}, B赢={label_counts[1]}, 平局={label_counts[2]}")
+
+    # 划分数据集
     train_set, valid_set = split_dataset(rows, args.test_ratio, seed=args.seed)
-    train_loader = DataLoader(train_set, batch_size=args.batch_size, shuffle=True, num_workers=0, collate_fn=collate_batch)
-    valid_loader = DataLoader(valid_set, batch_size=args.batch_size, shuffle=False, num_workers=0, collate_fn=collate_batch)
-    class_weights: torch.Tensor | None = None
-    if args.class_weighted:
-        total = sum(label_counts)
-        raw_weights = [total / max(c, 1) for c in label_counts]
-        class_weights = torch.tensor(raw_weights, dtype=torch.float32, device=device)
-        class_weights = class_weights / class_weights.mean().clamp_min(1e-8)
-        print("使用类别权重:", class_weights.detach().cpu().tolist())
-    model = LightInteractionRanker(
-        dim,
+    train_loader = DataLoader(
+        train_set,
+        batch_size=args.batch_size,
+        shuffle=True,
+        num_workers=0,
+        collate_fn=collate_batch
+    )
+    valid_loader = DataLoader(
+        valid_set,
+        batch_size=args.batch_size,
+        shuffle=False,
+        num_workers=0,
+        collate_fn=collate_batch
+    )
+
+    # 创建模型
+    model = BinaryRankerWithUncertainty(
+        d=dim,
         low_rank=args.low_rank,
         mlp_hidden=args.mlp_hidden,
+        confidence_hidden=args.confidence_hidden,
         normalize_inputs=args.normalize,
         dropout=args.dropout,
     ).to(device)
-    head = TernaryHead(dim, tie_hidden=args.tie_hidden, dropout=args.dropout).to(device)
-    optimizer = torch.optim.AdamW(list(model.parameters()) + list(head.parameters()), lr=args.lr, weight_decay=args.weight_decay)
-    scheduler: torch.optim.lr_scheduler._LRScheduler | torch.optim.lr_scheduler.ReduceLROnPlateau | None = None
+
+    print(f"\n模型参数量: {sum(p.numel() for p in model.parameters()):,}")
+
+    # 创建损失函数
+    if args.use_focal:
+        criterion = FocalBinaryRankingLoss(
+            gamma=args.focal_gamma,
+            tie_confidence_weight=args.tie_conf_weight,
+            tie_score_weight=args.tie_score_weight,
+            confidence_weighting=args.confidence_weighting,
+        )
+        print("使用Focal Loss")
+    else:
+        criterion = BinaryRankingLoss(
+            tie_confidence_weight=args.tie_conf_weight,
+            tie_score_weight=args.tie_score_weight,
+            confidence_weighting=args.confidence_weighting,
+        )
+
+    # 创建优化器
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=args.lr,
+        weight_decay=args.weight_decay
+    )
+
+    # 学习率调度器
+    scheduler = None
     if args.lr_scheduler == "cosine":
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
     elif args.lr_scheduler == "plateau":
-        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, factor=0.5, patience=args.scheduler_patience, verbose=True)
+        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+            optimizer,
+            mode='min',
+            factor=0.5,
+            patience=args.scheduler_patience,
+            verbose=True
+        )
+
+    # 训练循环
     best_acc = 0.0
     for epoch in range(1, args.epochs + 1):
+        print(f"\n{'='*60}")
+        print(f"Epoch {epoch}/{args.epochs}")
+        print(f"{'='*60}")
+
+        # 训练
         train_stat = train_one_epoch(
-            model,
-            head,
-            train_loader,
-            optimizer,
-            device,
-            epoch,
+            model=model,
+            criterion=criterion,
+            loader=train_loader,
+            optimizer=optimizer,
+            device=device,
+            epoch=epoch,
+            confidence_threshold=args.confidence_threshold,
             log_interval=args.log_interval,
-            class_weights=class_weights,
             grad_clip=args.grad_clip,
             random_swap_p=args.random_swap_p,
-            label_smoothing=args.label_smoothing,
-            aux_weight=args.aux_weight,
-            tie_mse_weight=args.tie_mse_weight,
         )
-        train_loss, train_acc, train_score, train_bilin, train_feat = train_stat.summarize()
+
+        train_summary = train_stat.summarize()
         current_lr = optimizer.param_groups[0]["lr"]
-        print(f"[Train {epoch:02d}] loss={train_loss:.4f} acc={train_acc:.3f} lr={current_lr:.2e} "
-              f"score_mean={train_score:.4f} bilin_mean={train_bilin:.4f} feat_mean={train_feat:.4f}")
-        eval_stat = evaluate(model, head, valid_loader, device, epoch, label_smoothing=args.label_smoothing)
-        eval_loss, eval_acc, _, _, _ = eval_stat.summarize()
+        print(f"\n[Train {epoch:02d}] "
+              f"loss={train_summary['loss']:.4f} "
+              f"acc={train_summary['acc']:.3f} "
+              f"lr={current_lr:.2e}")
+        print(f"  组件损失: ranking={train_summary['ranking_loss']:.4f}, "
+              f"tie_conf={train_summary['tie_conf_loss']:.4f}, "
+              f"tie_score={train_summary['tie_score_loss']:.4f}")
+
+        # 评估
+        eval_stat = evaluate(
+            model=model,
+            criterion=criterion,
+            loader=valid_loader,
+            device=device,
+            epoch=epoch,
+            confidence_threshold=args.confidence_threshold,
+        )
+
+        eval_summary = eval_stat.summarize()
+
+        # 学习率调度
         if scheduler is not None:
             if isinstance(scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
-                scheduler.step(eval_loss)
+                scheduler.step(eval_summary['loss'])
             else:
                 scheduler.step()
-        if eval_acc > best_acc:
-            best_acc = eval_acc
+
+        # 保存最佳模型
+        if eval_summary['acc'] > best_acc:
+            best_acc = eval_summary['acc']
             torch.save(
                 {
                     "model_state": model.state_dict(),
-                    "head_state": head.state_dict(),
                     "config": vars(args),
                     "epoch": epoch,
                     "dim": dim,
+                    "best_acc": best_acc,
                 },
                 args.output,
             )
-            print(f"  => 精度提升，保存模型到 {args.output}")
-    print(f"训练完成，最佳验证精度 {best_acc:.3f}。")
-    show_prediction_samples(model, head, valid_loader, device)
+            print(f"  => 精度提升到 {best_acc:.3f}，保存模型到 {args.output}")
 
-
-@torch.no_grad()
-def show_prediction_samples(model: LightInteractionRanker, head: TernaryHead, loader: DataLoader, device: torch.device, limit: int = 5) -> None:
-    """
-    打印若干样本的概率输出，辅助检查训练效果。
-    """
-    print("示例预测（真实标签, 概率向量）:")
-    count = 0
-    for v1, v2, labels in loader:
-        v1 = v1.to(device)
-        v2 = v2.to(device)
-        score, _, _ = model(v1, v2)
-        logits = head(v1, v2, score)
-        probs = F.softmax(logits, dim=-1)
-        for label, prob in zip(labels, probs):
-            print(f"  {label.item()} -> {prob.cpu().tolist()}")
-            count += 1
-            if count >= limit:
-                return
+    print(f"\n{'='*60}")
+    print(f"训练完成！最佳验证精度: {best_acc:.3f}")
+    print(f"{'='*60}\n")
 
 
 def parse_args() -> argparse.Namespace:
-    """
-    解析命令行参数，支持完整训练与 toy 测试两种模式。
-    """
-    # 获取脚本所在目录的父目录（项目根目录）
+    """解析命令行参数。"""
     script_dir = Path(__file__).resolve().parent
     project_root = script_dir.parent
     default_input = project_root / "dataset" / "train_embeddings.csv"
     default_output = script_dir / "light_ranker.pt"
 
-    parser = argparse.ArgumentParser(description="训练轻量交互三分类模型")
-    parser.add_argument("--input", type=str, default=str(default_input), help="嵌入 CSV 路径")
+    parser = argparse.ArgumentParser(description="训练二分类+置信度排序模型")
+
+    # 数据参数
+    parser.add_argument("--input", type=str, default=str(default_input), help="嵌入CSV路径")
     parser.add_argument("--output", type=str, default=str(default_output), help="模型保存路径")
-    parser.add_argument("--epochs", type=int, default=5, help="训练轮数")
-    parser.add_argument("--batch-size", type=int, default=256, help="批大小")
-    parser.add_argument("--lr", type=float, default=1e-3, help="学习率")
-    parser.add_argument("--weight-decay", type=float, default=1e-4, help="权重衰减系数")
-    parser.add_argument("--low-rank", type=int, default=128, help="双线性低秩维度")
-    parser.add_argument("--mlp-hidden", type=int, default=512, help="特征 MLP 隐层宽度")
     parser.add_argument("--test-ratio", type=float, default=0.2, help="验证集占比")
+    parser.add_argument("--toy-samples", type=int, default=0, help="Toy模式样本数（0=完整数据）")
+
+    # 训练参数
+    parser.add_argument("--epochs", type=int, default=10, help="训练轮数")
+    parser.add_argument("--batch-size", type=int, default=256, help="批大小")
+    parser.add_argument("--lr", type=float, default=5e-4, help="学习率")
+    parser.add_argument("--weight-decay", type=float, default=1e-3, help="权重衰减")
+    parser.add_argument("--grad-clip", type=float, default=0.5, help="梯度裁剪阈值")
     parser.add_argument("--seed", type=int, default=42, help="随机种子")
-    parser.add_argument("--device", type=str, default=None, help="指定训练设备，如 cuda:0")
-    parser.add_argument("--toy-samples", type=int, default=0, help="toy 模式使用的样本条数，0 表示完整数据")
-    parser.add_argument("--log-interval", type=int, default=10, help="训练日志打印间隔")
-    parser.add_argument("--class-weighted", action="store_true", help="是否按类别频次反比设定交叉熵权重")
-    parser.add_argument("--grad-clip", type=float, default=1.0, help="梯度裁剪阈值，<=0 表示关闭")
-    parser.add_argument("--lr-scheduler", type=str, default="none", choices=["none", "cosine", "plateau"], help="学习率调度策略")
-    parser.add_argument("--scheduler-patience", type=int, default=1, help="ReduceLROnPlateau 的耐心轮数")
-    parser.add_argument("--tie-hidden", type=int, default=256, help="tie 分支 MLP 隐层宽度")
-    # 稳健性与泛化增强选项
-    parser.add_argument("--normalize", action="store_true", help="对输入嵌入做 L2 归一化")
-    parser.add_argument("--dropout", type=float, default=0.1, help="MLP 与 tie head 的 dropout 比例")
-    parser.add_argument("--random-swap-p", type=float, default=0.5, help="训练时 A/B 随机对调概率（仅训练集）")
-    parser.add_argument("--label-smoothing", type=float, default=0.05, help="交叉熵的 label smoothing 系数")
-    parser.add_argument("--aux-weight", type=float, default=0.2, help="辅助对比损失权重（0 关闭）")
-    parser.add_argument("--tie-mse-weight", type=float, default=0.5, help="平局样本分数接近 0 的约束权重")
+    parser.add_argument("--device", type=str, default=None, help="训练设备")
+
+    # 模型参数
+    parser.add_argument("--low-rank", type=int, default=128, help="Bilinear低秩维度")
+    parser.add_argument("--mlp-hidden", type=int, default=256, help="Score MLP隐层宽度")
+    parser.add_argument("--confidence-hidden", type=int, default=128, help="Confidence MLP隐层宽度")
+    parser.add_argument("--normalize", action="store_true", help="对输入嵌入做L2归一化（强烈推荐）")
+    parser.add_argument("--dropout", type=float, default=0.2, help="Dropout比例")
+
+    # 损失函数参数
+    parser.add_argument("--tie-conf-weight", type=float, default=1.0, help="平局置信度损失权重")
+    parser.add_argument("--tie-score-weight", type=float, default=0.5, help="平局分数损失权重")
+    parser.add_argument("--confidence-weighting", action="store_true", default=True, help="用置信度加权非平局损失")
+    parser.add_argument("--use-focal", action="store_true", help="使用Focal Loss")
+    parser.add_argument("--focal-gamma", type=float, default=2.0, help="Focal Loss的gamma参数")
+
+    # 推理参数
+    parser.add_argument("--confidence-threshold", type=float, default=0.6, help="平局判定的置信度阈值")
+
+    # 数据增强
+    parser.add_argument("--random-swap-p", type=float, default=0.5, help="训练时A/B随机对调概率")
+
+    # 学习率调度
+    parser.add_argument("--lr-scheduler", type=str, default="cosine", choices=["none", "cosine", "plateau"], help="学习率调度策略")
+    parser.add_argument("--scheduler-patience", type=int, default=2, help="Plateau调度器耐心轮数")
+
+    # 日志
+    parser.add_argument("--log-interval", type=int, default=20, help="训练日志打印间隔")
+
     return parser.parse_args()
 
 
-def run_toy_demo(dim: int = 16) -> None:
-    """
-    使用随机生成的 toy 数据集验证模型正向与训练流程。
-    """
-    print("运行 toy demo，验证模型与损失是否可用。")
-    set_seed(123)
-    size = 64
-    v1 = F.normalize(torch.randn(size, dim), dim=-1)
-    v2 = F.normalize(torch.randn(size, dim), dim=-1)
-    labels = torch.randint(0, 3, (size,), dtype=torch.long)
-    dataset = EmbeddingDataset([(a, b, int(l.item())) for a, b, l in zip(v1, v2, labels)])
-    loader = DataLoader(dataset, batch_size=16, shuffle=True, collate_fn=collate_batch)
-    model = LightInteractionRanker(dim, low_rank=8, mlp_hidden=32, normalize_inputs=True, dropout=0.1)
-    head = TernaryHead(dim, tie_hidden=64, dropout=0.1)
-    optimizer = torch.optim.AdamW(list(model.parameters()) + list(head.parameters()), lr=1e-3)
-    for epoch in range(1, 3):
-        stat = train_one_epoch(
-            model,
-            head,
-            loader,
-            optimizer,
-            torch.device("cpu"),
-            epoch,
-            log_interval=2,
-            grad_clip=1.0,
-            random_swap_p=0.5,
-            label_smoothing=0.05,
-            aux_weight=0.2,
-        )
-        loss, acc, _, _, _ = stat.summarize()
-        print(f"[Toy Train {epoch}] loss={loss:.4f} acc={acc:.3f}")
-
-
 def main() -> None:
-    """
-    区分 toy 与正式训练两种模式。
-    """
+    """主函数。"""
     args = parse_args()
     if args.toy_samples and args.toy_samples < 16:
-        raise ValueError("toy_samples 至少为 16，以确保批次内有足够样本。")
-    if args.toy_samples:
-        run_toy_demo()
+        raise ValueError("toy_samples 至少为 16。")
+
     run_training(args)
 
 
