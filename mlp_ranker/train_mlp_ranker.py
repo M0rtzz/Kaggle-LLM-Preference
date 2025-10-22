@@ -24,6 +24,40 @@ from torch.nn.utils import clip_grad_norm_
 
 # 导入新的模型和损失函数
 from models import BinaryRankerWithUncertainty, predict_with_threshold
+
+
+def compute_direction_prior(
+    rows: Sequence[Tuple[torch.Tensor, torch.Tensor, int]],
+    normalize: bool = True,
+) -> torch.Tensor | None:
+    """基于训练集估计方向先验w = mean(Δ_A) − mean(Δ_B)。
+
+    参数:
+        rows: 训练样本（embedding_a, embedding_b, label）
+        normalize: 是否在计算前对向量做L2归一化（与模型一致）
+    返回:
+        单位向量w: [d]；若A/B不足则返回None
+    """
+    deltas_a: list[torch.Tensor] = []
+    deltas_b: list[torch.Tensor] = []
+    for a, b, y in rows:
+        if normalize:
+            a = torch.nn.functional.normalize(a, p=2, dim=0)
+            b = torch.nn.functional.normalize(b, p=2, dim=0)
+        d = a - b
+        if y == 0:
+            deltas_a.append(d)
+        elif y == 1:
+            deltas_b.append(d)
+    if not deltas_a or not deltas_b:
+        return None
+    da = torch.stack(deltas_a, dim=0).mean(dim=0)
+    db = torch.stack(deltas_b, dim=0).mean(dim=0)
+    w = da - db
+    n = torch.norm(w, p=2)
+    if n.item() == 0:
+        return None
+    return w / n
 from losses import BinaryRankingLoss, FocalBinaryRankingLoss
 
 
@@ -200,6 +234,8 @@ def train_one_epoch(
     log_interval: int = 20,
     grad_clip: float | None = None,
     random_swap_p: float = 0.0,
+    direction_w: torch.Tensor | None = None,
+    lambda_dir: float = 0.0,
 ) -> BatchStat:
     """训练单个epoch。"""
     model.train()
@@ -229,6 +265,23 @@ def train_one_epoch(
 
         # 计算损失
         loss, metrics = criterion(score, confidence, labels)
+
+        # 方向先验正则：鼓励 y_sign·(Δ·w) 足够大（线性一致性）
+        if direction_w is not None and lambda_dir > 0:
+            v1_eff = torch.nn.functional.normalize(v1, p=2, dim=-1) if model.normalize_inputs else v1
+            v2_eff = torch.nn.functional.normalize(v2, p=2, dim=-1) if model.normalize_inputs else v2
+            delta = (v1_eff - v2_eff)
+            # y_sign: A赢=+1, B赢=-1，仅对非平局样本
+            non_tie = (labels != 2)
+            if non_tie.any():
+                y_sign = torch.where(labels[non_tie] == 0,
+                                     torch.ones(1, device=device),
+                                     -torch.ones(1, device=device))
+                s_dir = (delta[non_tie] @ direction_w.to(device)).squeeze()
+                margin = 0.5
+                dir_loss = torch.relu(margin - y_sign * s_dir).mean()
+                loss = loss + lambda_dir * dir_loss
+                metrics['dir_loss'] = float(dir_loss.item())
 
         # 反向传播
         loss.backward()
@@ -268,6 +321,7 @@ def evaluate(
     device: torch.device,
     epoch: int,
     confidence_threshold: float,
+    symmetrize: bool = False,
 ) -> BatchStat:
     """在验证集上评估。"""
     model.eval()
@@ -281,8 +335,12 @@ def evaluate(
         v2 = v2.to(device)
         labels = labels.to(device)
 
-        # 前向传播
+        # 前向传播（可选A/B对调集成）
         score, confidence, _ = model(v1, v2)
+        if symmetrize:
+            score_ba, conf_ba, _ = model(v2, v1)
+            score = (score - score_ba) / 2.0
+            confidence = (confidence + conf_ba) / 2.0
 
         # 计算损失
         loss, metrics = criterion(score, confidence, labels)
@@ -315,6 +373,23 @@ def evaluate(
     return stat
 
 
+def _auc_rank_based(scores: torch.Tensor, labels: torch.Tensor) -> float:
+    """无依赖计算ROC-AUC（仅非平局样本）。"""
+    s = scores.detach().cpu().numpy().astype(float)
+    y = labels.detach().cpu().numpy().astype(int)
+    mask = (y != 2)
+    s = s[mask]
+    y = (y[mask] == 0).astype(int)  # A赢为正类
+    if s.size == 0 or y.sum() == 0 or (1 - y).sum() == 0:
+        return float('nan')
+    import numpy as np  # 局部导入以保持文件顶部整洁
+    ranks = s.argsort().argsort().astype(float) + 1.0
+    n_pos = y.sum()
+    n_neg = (1 - y).sum()
+    auc = (ranks[y == 1].sum() - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg)
+    return float(auc)
+
+
 def run_training(args: argparse.Namespace) -> None:
     """主训练入口。"""
     device = torch.device(args.device if args.device else ("cuda" if torch.cuda.is_available() else "cpu"))
@@ -341,6 +416,16 @@ def run_training(args: argparse.Namespace) -> None:
 
     # 划分数据集
     train_set, valid_set = split_dataset(rows, args.test_ratio, seed=args.seed)
+
+    # 基于训练集估计方向先验w
+    direction_w: torch.Tensor | None = None
+    if args.use_direction_prior:
+        direction_w = compute_direction_prior(train_set.rows, normalize=args.normalize)
+        if direction_w is not None:
+            print("\n方向先验 w 已估计：")
+            print(f"  ‖w‖2 = {torch.norm(direction_w).item():.4f}")
+        else:
+            print("\n方向先验 w 估计失败（A/B类别样本不足或零向量）")
     train_loader = DataLoader(
         train_set,
         batch_size=args.batch_size,
@@ -423,6 +508,8 @@ def run_training(args: argparse.Namespace) -> None:
             log_interval=args.log_interval,
             grad_clip=args.grad_clip,
             random_swap_p=args.random_swap_p,
+            direction_w=direction_w.to(device) if direction_w is not None else None,
+            lambda_dir=args.lambda_dir,
         )
 
         train_summary = train_stat.summarize()
@@ -443,9 +530,49 @@ def run_training(args: argparse.Namespace) -> None:
             device=device,
             epoch=epoch,
             confidence_threshold=args.confidence_threshold,
+            symmetrize=args.symmetrize_eval,
         )
 
         eval_summary = eval_stat.summarize()
+
+        # 计算AUC（非平局上的线性可分性）
+        # 需再次跑一遍前向得到score（避免在evaluate里存储大量中间态）
+        model.eval()
+        all_scores = []
+        all_labels = []
+        all_confs = []
+        with torch.no_grad():
+            for v1, v2, labels in valid_loader:
+                v1 = v1.to(device)
+                v2 = v2.to(device)
+                score, confidence, _ = model(v1, v2)
+                if args.symmetrize_eval:
+                    score_ba, conf_ba, _ = model(v2, v1)
+                    score = (score - score_ba) / 2.0
+                    confidence = (confidence + conf_ba) / 2.0
+                all_scores.append(score.squeeze())
+                all_labels.append(labels.to(device))
+                all_confs.append(confidence.squeeze())
+        all_scores_t = torch.cat(all_scores, dim=0)
+        all_labels_t = torch.cat(all_labels, dim=0)
+        all_confs_t = torch.cat(all_confs, dim=0)
+        auc = _auc_rank_based(all_scores_t, all_labels_t)
+        print(f"  非平局AUC: {auc:.3f}")
+
+        # 阈值搜索（可选）
+        if args.tune_threshold:
+            th_grid = [0.4, 0.5, 0.6, 0.7, 0.8]
+            best_th = args.confidence_threshold
+            best_acc_eval = -1.0
+            for th in th_grid:
+                pred = predict_with_threshold(all_scores_t, all_confs_t, threshold=th)
+                acc_val = (pred.cpu() == all_labels_t.cpu()).float().mean().item()
+                if acc_val > best_acc_eval:
+                    best_acc_eval = acc_val
+                    best_th = th
+            if best_th != args.confidence_threshold:
+                print(f"  网格搜索更新阈值: {args.confidence_threshold:.2f} → {best_th:.2f} (val acc={best_acc_eval:.3f})")
+                args.confidence_threshold = best_th
 
         # 学习率调度
         if scheduler is not None:
@@ -454,23 +581,24 @@ def run_training(args: argparse.Namespace) -> None:
             else:
                 scheduler.step()
 
-        # 保存最佳模型
-        if eval_summary['acc'] > best_acc:
-            best_acc = eval_summary['acc']
+        # 保存最佳模型（可选按AUC或Acc）
+        metric_value = auc if args.early_stop_metric == 'auc' else eval_summary['acc']
+        if metric_value > best_acc:
+            best_acc = metric_value
             torch.save(
                 {
                     "model_state": model.state_dict(),
                     "config": vars(args),
                     "epoch": epoch,
                     "dim": dim,
-                    "best_acc": best_acc,
+                    "best_metric": best_acc,
                 },
                 args.output,
             )
-            print(f"  => 精度提升到 {best_acc:.3f}，保存模型到 {args.output}")
+            print(f"  => 最佳{args.early_stop_metric}提升到 {best_acc:.3f}，保存模型到 {args.output}")
 
     print(f"\n{'='*60}")
-    print(f"训练完成！最佳验证精度: {best_acc:.3f}")
+    print(f"训练完成！最佳验证{args.early_stop_metric}: {best_acc:.3f}")
     print(f"{'='*60}\n")
 
 
@@ -505,6 +633,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--normalize", action="store_true", help="对输入嵌入做L2归一化（强烈推荐）")
     parser.add_argument("--dropout", type=float, default=0.2, help="Dropout比例")
 
+    # 方向先验
+    parser.add_argument("--use-direction-prior", action="store_true", help="使用训练集估计的方向先验w进行正则化")
+    parser.add_argument("--lambda-dir", type=float, default=0.05, help="方向一致性正则权重")
+
     # 损失函数参数
     parser.add_argument("--tie-conf-weight", type=float, default=1.0, help="平局置信度损失权重")
     parser.add_argument("--tie-score-weight", type=float, default=0.5, help="平局分数损失权重")
@@ -514,6 +646,8 @@ def parse_args() -> argparse.Namespace:
 
     # 推理参数
     parser.add_argument("--confidence-threshold", type=float, default=0.6, help="平局判定的置信度阈值")
+    parser.add_argument("--symmetrize-eval", action="store_true", help="验证时进行A/B对调集成以提升稳健性")
+    parser.add_argument("--tune-threshold", action="store_true", help="在验证集上网格搜索最佳置信度阈值")
 
     # 数据增强
     parser.add_argument("--random-swap-p", type=float, default=0.5, help="训练时A/B随机对调概率")
@@ -522,8 +656,29 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lr-scheduler", type=str, default="cosine", choices=["none", "cosine", "plateau"], help="学习率调度策略")
     parser.add_argument("--scheduler-patience", type=int, default=2, help="Plateau调度器耐心轮数")
 
+    # 早停指标
+    parser.add_argument("--early-stop-metric", type=str, default="acc", choices=["acc", "auc"], help="保存最佳模型使用的指标")
+
+    # 便捷关闭开关（默认开启时可关闭）
+    parser.add_argument("--no-normalize", dest="normalize", action="store_false", help="关闭L2归一化")
+    parser.add_argument("--no-direction-prior", dest="use_direction_prior", action="store_false", help="关闭方向先验正则")
+    parser.add_argument("--no-symmetrize-eval", dest="symmetrize_eval", action="store_false", help="关闭验证集A/B对调集成")
+    parser.add_argument("--no-tune-threshold", dest="tune_threshold", action="store_false", help="关闭验证阈值网格搜索")
+    parser.add_argument("--no-focal", dest="use_focal", action="store_false", help="关闭Focal Loss")
+
     # 日志
     parser.add_argument("--log-interval", type=int, default=20, help="训练日志打印间隔")
+
+    # ========== 默认开启与诊断一致的配置 ==========
+    # 说明：可在命令行通过 --no-* 或显式关闭相关开关进行对照实验。
+    parser.set_defaults(
+        normalize=True,                 # 归一化与诊断一致
+        use_direction_prior=True,       # 启用方向先验正则
+        symmetrize_eval=True,           # 验证时A/B对调集成
+        tune_threshold=True,            # 网格搜索阈值
+        early_stop_metric="auc",       # 以AUC作为早停与保存指标
+        use_focal=True,                 # 启用Focal以聚焦难例
+    )
 
     return parser.parse_args()
 

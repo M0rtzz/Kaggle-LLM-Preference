@@ -598,28 +598,10 @@ def run_diagnosis(args: argparse.Namespace) -> None:
     print(f"标签分布: A赢={label_counts[0]}, B赢={label_counts[1]}, 平局={label_counts[2]}")
     print(f"嵌入维度: {rows[0][0].numel()}")
 
-    # 可选L2归一化
-    if args.normalize:
-        print("\n进行L2归一化...")
-        rows = maybe_normalize_rows(rows, normalize=True)
-        # 简要输出范数统计以核对
-        norms = []
-        for i, (a, b, _) in enumerate(rows):
-            if i >= 1000:
-                break
-            norms.append(float(torch.norm(a, p=2).item()))
-            norms.append(float(torch.norm(b, p=2).item()))
-        if norms:
-            norms = np.array(norms)
-            print(f"归一化后范数均值≈{norms.mean():.4f}, 标准差≈{norms.std():.4e}")
-
     # 运行各项分析
     analyze_cosine_similarity(rows)
     analyze_euclidean_distance(rows)
     analyze_feature_statistics(rows)
-    if args.normalize:
-        analyze_cosine_euclid_consistency(rows)
-    analyze_linear_projection_separability(rows)
     analyze_per_dimension_variance(rows, top_k=args.top_k)
 
     print("\n" + "="*60)
@@ -638,10 +620,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--input", type=str, default=str(default_input), help="嵌入CSV路径")
     parser.add_argument("--limit", type=int, default=5000, help="采样数量（加速分析）")
     parser.add_argument("--top-k", type=int, default=20, help="显示Top-K判别维度")
-    # 归一化选项
-    parser.add_argument("--normalize", dest="normalize", action="store_true", help="对嵌入做L2归一化（默认开启）")
-    parser.add_argument("--no-normalize", dest="normalize", action="store_false", help="关闭L2归一化")
-    parser.set_defaults(normalize=True)
 
     return parser.parse_args()
 
