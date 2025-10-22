@@ -129,7 +129,11 @@ def process_embeddings(input_file, output_file, batch_size=100, test_mode=False,
     print("开始处理数据...")
     print("=" * 60)
 
-    for idx, row in tqdm(df_todo.iterrows(), total=len(df_todo), desc="处理进度"):
+    # 使用 tqdm 包装索引范围，并创建进度条对象
+    pbar = tqdm(range(len(df_todo)), desc="处理进度")
+    for i in pbar:
+        idx = df_todo.index[i]
+        row = df_todo.iloc[i]
         try:
             # 解析 prompt
             prompt = parse_prompt(row['prompt'])
@@ -174,11 +178,11 @@ def process_embeddings(input_file, output_file, batch_size=100, test_mode=False,
                 else:
                     df_temp.to_csv(output_file, mode='w', header=True, index=False)
 
-                print(f"\n✓ 已保存 {len(temp_results)} 条数据到 {output_file}")
+                tqdm.write(f"✓ 已保存 {len(temp_results)} 条数据到 {output_file}")
                 temp_results = []
 
         except Exception as e:
-            print(f"\n✗ 处理 ID {row['id']} 时出错: {e}")
+            tqdm.write(f"✗ 处理 ID {row['id']} 时出错: {e}")
             continue
 
     # 保存剩余数据
