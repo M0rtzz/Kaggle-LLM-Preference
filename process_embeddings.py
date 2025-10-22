@@ -4,41 +4,38 @@
 """
 
 import pandas as pd
-import torch
-from transformers import AutoTokenizer, AutoModel
 import os
 import json
 import numpy as np
 from tqdm import tqdm
 import argparse
+from openai import OpenAI
 
 
-def load_model():
-    """加载 Qwen3-Embedding-0.6B 模型"""
-    model_path = os.path.join(os.getcwd(), "models", "Qwen3-Embedding-0.6B")
+def init_dashscope_client():
+    """初始化 DashScope API 客户端（使用 Qwen3-Embedding-8B API）"""
+    # 从环境变量读取 API 配置
+    api_base = os.getenv(
+        'DASHSCOPE_API_BASE',
+        'https://dashscope.aliyuncs.com/compatible-mode/v1'
+    )
+    api_key = os.getenv('DASHSCOPE_API_KEY')
 
-    if not os.path.exists(model_path):
-        raise FileNotFoundError(f"模型不存在: {model_path}\n请先运行 download_model.py 下载模型")
+    if not api_key:
+        raise ValueError(
+            "未设置 DASHSCOPE_API_KEY 环境变量\n"
+            "请先设置: export DASHSCOPE_API_KEY='your-api-key'"
+        )
 
-    print("加载模型...")
-    tokenizer = AutoTokenizer.from_pretrained(
-        model_path,
-        trust_remote_code=True,
-        local_files_only=True
+    print(f"✓ 初始化 DashScope 客户端")
+    print(f"  API Base: {api_base}")
+
+    client = OpenAI(
+        base_url=api_base,
+        api_key=api_key
     )
 
-    model = AutoModel.from_pretrained(
-        model_path,
-        trust_remote_code=True,
-        local_files_only=True
-    )
-
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = model.to(device)
-    model.eval()
-
-    print(f"✓ 模型加载成功，设备: {device}")
-    return tokenizer, model, device
+    return client
 
 
 def parse_prompt(prompt_str):
@@ -52,14 +49,30 @@ def parse_prompt(prompt_str):
         return str(prompt_str)
 
 
-def get_embedding(text, tokenizer, model, device):
-    """获取文本的 embedding 向量"""
-    with torch.no_grad():
-        inputs = tokenizer(text, return_tensors="pt", padding=True, truncation=True, max_length=512).to(device)
-        outputs = model(**inputs)
-        # 使用 [CLS] token 的 embedding 或平均池化
-        embeddings = outputs.last_hidden_state[:, 0, :].cpu().numpy()  # [CLS] token
-        return embeddings[0]  # 返回一维向量
+def get_embedding(text, client, model_name="text-embedding-v4"):
+    """
+    通过 DashScope API 获取文本的 embedding 向量
+
+    Args:
+        text: 输入文本
+        client: OpenAI 兼容客户端
+        model_name: 使用的模型
+
+    Returns:
+        numpy array，embedding 向量（维度 2048)
+    """
+    try:
+        response = client.embeddings.create(
+            model=model_name,
+            input=text,
+            encoding_format="float",  # 明确指定返回 float 格式
+            dimensions=2048
+        )
+        # 提取 embedding 向量
+        embedding = np.array(response.data[0].embedding, dtype=np.float32)
+        return embedding
+    except Exception as e:
+        raise RuntimeError(f"调用 embedding API 失败: {e}")
 
 
 def load_checkpoint(output_file):
@@ -85,9 +98,9 @@ def string_to_embedding(embedding_str):
     return np.array([float(x) for x in embedding_str.split()])
 
 
-def process_embeddings(input_file, output_file, batch_size=100, test_mode=False, test_rows=3):
+def process_embeddings(input_file, output_file, batch_size=100, test_mode=False, test_rows=3, model_name="text-embedding-v4"):
     """
-    处理数据集并生成 embeddings
+    处理数据集并生成 embeddings（使用 API）
 
     Args:
         input_file: 输入的 CSV 文件路径
@@ -95,10 +108,11 @@ def process_embeddings(input_file, output_file, batch_size=100, test_mode=False,
         batch_size: 每处理多少条数据保存一次
         test_mode: 是否为测试模式
         test_rows: 测试模式下处理的行数
+        model_name: DashScope 上的模型名称
     """
 
-    # 加载模型
-    tokenizer, model, device = load_model()
+    # 初始化 DashScope API 客户端
+    client = init_dashscope_client()
 
     # 读取数据
     print(f"\n读取数据集: {input_file}")
@@ -144,9 +158,9 @@ def process_embeddings(input_file, output_file, batch_size=100, test_mode=False,
             text_a = prompt + " " + response_a
             text_b = prompt + " " + response_b
 
-            # 生成 embeddings
-            embedding_a = get_embedding(text_a, tokenizer, model, device)
-            embedding_b = get_embedding(text_b, tokenizer, model, device)
+            # 生成 embeddings（通过 API）
+            embedding_a = get_embedding(text_a, client, model_name)
+            embedding_b = get_embedding(text_b, client, model_name)
 
             # 转换为字符串
             embedding_a_str = embedding_to_string(embedding_a)
@@ -212,10 +226,11 @@ def process_embeddings(input_file, output_file, batch_size=100, test_mode=False,
 
 
 def main():
-    parser = argparse.ArgumentParser(description='处理 LLM Preference 数据集并生成 embeddings')
+    parser = argparse.ArgumentParser(description='处理 LLM Preference 数据集并通过 DashScope API 生成 embeddings')
     parser.add_argument('--input', type=str, default='dataset/train.csv', help='输入 CSV 文件路径')
     parser.add_argument('--output', type=str, default='dataset/train_embeddings.csv', help='输出 CSV 文件路径')
     parser.add_argument('--batch-size', type=int, default=100, help='每处理多少条数据保存一次')
+    parser.add_argument('--model', type=str, default='text-embedding-v4', help='DashScope 模型名称')
     parser.add_argument('--test', action='store_true', help='测试模式（仅处理前3行）')
     parser.add_argument('--test-rows', type=int, default=3, help='测试模式下处理的行数')
 
@@ -226,6 +241,7 @@ def main():
         input_file=args.input,
         output_file=args.output,
         batch_size=args.batch_size,
+        model_name=args.model,
         test_mode=args.test,
         test_rows=args.test_rows
     )

@@ -70,68 +70,81 @@ class BinaryRankingLoss(nn.Module):
         device = score.device
         metrics = {}
 
-        # ========== 1. 非平局样本：加权二分类损失 + 置信度鼓励 ==========
+        # ========== 1. 非平局样本：Pairwise Ranking Loss ==========
         non_tie_mask = (label != 2)
         ranking_loss = torch.tensor(0.0, device=device)
 
         if non_tie_mask.any():
-            # 将0/1标签转为二分类目标
-            # label=0 (A赢) → target=1 (score应该>0)
-            # label=1 (B赢) → target=0 (score应该<0)
-            y_binary = (label[non_tie_mask] == 0).float()
+            # 将0/1标签转为±1符号
+            # label=0 (A赢) → y=+1 (score应该>0)
+            # label=1 (B赢) → y=-1 (score应该<0)
+            y_sign = torch.where(label[non_tie_mask] == 0,
+                                torch.ones(1, device=device),
+                                -torch.ones(1, device=device))
 
-            s = score[non_tie_mask]
-            c = confidence[non_tie_mask]
+            s = score[non_tie_mask].squeeze()
 
-            # BCE loss with logits
-            bce = F.binary_cross_entropy_with_logits(s, y_binary, reduction='none')
-
-            if self.confidence_weighting:
-                # 置信度越高，错误惩罚越大
-                # 权重范围：[min_weight, 1.0]，由confidence线性插值
-                weight = self.min_confidence_weight + (1.0 - self.min_confidence_weight) * c
-                ranking_loss = (weight * bce).mean()
-            else:
-                ranking_loss = bce.mean()
-
-            # 🔥 关键修复：强烈鼓励非平局样本的高置信度
-            # 使用二元交叉熵：BCE(conf, target=1)
-            # 理想情况：非平局样本的confidence → 1
-            confidence_target = torch.ones_like(c)
-            confidence_bce = F.binary_cross_entropy(c.clamp(min=1e-7, max=1-1e-7), confidence_target)
-            ranking_loss = ranking_loss + 1.0 * confidence_bce  # 增大权重到1.0
+            # Pairwise Ranking Loss (Hinge Loss with margin)
+            # 目标：y*s > margin
+            margin = 1.0
+            ranking_loss = torch.relu(margin - y_sign * s).mean()
 
             metrics['ranking_loss'] = ranking_loss.item()
-            metrics['non_tie_confidence_mean'] = c.mean().item()
+            metrics['non_tie_confidence_mean'] = confidence[non_tie_mask].mean().item() if non_tie_mask.any() else 0.0
         else:
             metrics['ranking_loss'] = 0.0
             metrics['non_tie_confidence_mean'] = 0.0
 
-        # ========== 2. 平局样本：置信度正则化 ==========
-        tie_mask = (label == 2)
-        tie_conf_loss = torch.tensor(0.0, device=device)
+        # ========== 2. 置信度Hinge Loss（硬边界约束） ==========
+        conf_hinge_loss = torch.tensor(0.0, device=device)
 
-        if tie_mask.any():
-            c_tie = confidence[tie_mask]
+        # 非平局样本：confidence应该 > 0.75（上边界）
+        if non_tie_mask.any():
+            conf_pos = confidence[non_tie_mask].squeeze()
+            upper_threshold = 0.75
+            # Hinge: 如果conf < 0.75，惩罚 (0.75 - conf)
+            loss_pos = torch.relu(upper_threshold - conf_pos).mean()
 
-            # 鼓励低置信度：直接惩罚confidence值
-            # 理想情况：平局样本的confidence → 0
-            tie_conf_loss = c_tie.mean()
+            conf_hinge_loss = conf_hinge_loss + 5.0 * loss_pos  # 强权重
 
-            metrics['tie_confidence_loss'] = tie_conf_loss.item()
-            metrics['tie_confidence_mean'] = c_tie.mean().item()
+            metrics['non_tie_confidence_mean'] = conf_pos.mean().item()
+        else:
+            metrics['non_tie_confidence_mean'] = 0.0
+
+        # 平局样本：confidence应该 < 0.35（下边界）
+        if (label == 2).any():
+            conf_neg = confidence[label == 2].squeeze()
+            lower_threshold = 0.35
+            # Hinge: 如果conf > 0.35，惩罚 (conf - 0.35)
+            loss_neg = torch.relu(conf_neg - lower_threshold).mean()
+
+            conf_hinge_loss = conf_hinge_loss + 5.0 * loss_neg  # 强权重
+
+            metrics['tie_confidence_loss'] = loss_neg.item()
+            metrics['tie_confidence_mean'] = conf_neg.mean().item()
         else:
             metrics['tie_confidence_loss'] = 0.0
             metrics['tie_confidence_mean'] = 0.0
 
+        # 额外：Margin违反惩罚（确保conf_neg < conf_pos - 0.4）
+        if non_tie_mask.any() and (label == 2).any():
+            margin = 0.4
+            conf_pos_mean = confidence[non_tie_mask].mean()
+            conf_neg_mean = confidence[label == 2].mean()
+            margin_violation = torch.relu(conf_neg_mean - conf_pos_mean + margin)
+            conf_hinge_loss = conf_hinge_loss + 10.0 * margin_violation  # 极强权重
+
+            metrics['margin_violation'] = margin_violation.item()
+        else:
+            metrics['margin_violation'] = 0.0
+
         # ========== 3. 平局样本：分数正则化 ==========
         tie_score_loss = torch.tensor(0.0, device=device)
 
-        if tie_mask.any():
-            s_tie = score[tie_mask]
+        if (label == 2).any():
+            s_tie = score[label == 2]
 
             # 鼓励分数接近0：平局意味着A和B难分伯仲
-            # 理想情况：平局样本的|score| → 0
             tie_score_loss = s_tie.pow(2).mean()
 
             metrics['tie_score_loss'] = tie_score_loss.item()
@@ -143,7 +156,7 @@ class BinaryRankingLoss(nn.Module):
         # ========== 4. 总损失 ==========
         total_loss = (
             ranking_loss
-            + self.tie_confidence_weight * tie_conf_loss
+            + self.tie_confidence_weight * conf_hinge_loss  # 使用Hinge Loss
             + self.tie_score_weight * tie_score_loss
         )
 
