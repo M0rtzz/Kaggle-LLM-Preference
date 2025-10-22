@@ -30,6 +30,10 @@
 │   └── train_embeddings.csv   # 生成的 embedding 特征
 ├── models/
 │   └── Qwen3-Embedding-0.6B/  # 本地 embedding 模型
+├── mlp_ranker/
+│   ├── train_mlp_ranker.py    # 三分类轻交互排序器训练脚本
+│   ├── light_ranker.pt        # 训练好的模型（生成于训练过程）
+│   └── README.md              # 模型使用说明
 ├── process_embeddings.py      # embedding 生成脚本
 └── test_model.py              # 模型测试脚本
 ```
@@ -55,9 +59,32 @@ python process_embeddings.py --test
 python process_embeddings.py --batch-size 200
 ```
 
-### 参数说明
+### 3. 训练轻交互三分类模型
 
-- `--input`: 输入的训练数据 CSV 文件路径
+```bash
+# 可先在 toy 模式验证流程
+python mlp_ranker/train_mlp_ranker.py --toy-samples 64 --epochs 1 --batch-size 32
+
+# 使用全部嵌入训练，并保存最优模型
+python mlp_ranker/train_mlp_ranker.py --input dataset/train_embeddings.csv --epochs 5 --batch-size 256
+```
+
+**train_mlp_ranker.py 常用参数说明**:
+- `--input`: 输入嵌入 CSV 文件路径（默认 `dataset/train_embeddings.csv`）
+- `--output`: 输出模型保存路径（默认 `mlp_ranker/light_ranker.pt`）
+- `--epochs`: 训练轮数（默认 5）
+- `--batch-size`: 批大小（默认 256）
+- `--lr`: 学习率（默认 1e-3）
+- `--weight-decay`: 权重衰减（默认 1e-4）
+- `--low-rank`: 双线性交互的低秩维度（默认 128）
+- `--mlp-hidden`: 差分特征 MLP 的隐层宽度（默认 512）
+- `--test-ratio`: 训练/验证划分比例（默认 0.2 即 8:2）
+- `--toy-samples`: toy 模式样本数，设为正数时仅加载指定条数（默认 0）
+- `--log-interval`: 训练日志打印间隔（默认 10）
+- `--device`: 指定训练设备如 `cuda:0`（默认自动选择）
+
+**process_embeddings.py 常用参数说明**:
+- `--input`: 输入的原始数据 CSV 文件路径
 - `--output`: 输出的 embedding CSV 文件路径
 - `--batch-size`: 批次保存大小（默认100）
 - `--test`: 测试模式，仅处理少量数据
@@ -69,6 +96,16 @@ python process_embeddings.py --batch-size 200
 - 批量保存：定期保存进度，防止数据丢失
 - GPU 加速：自动检测并使用 CUDA 设备
 - 进度可视化：使用 tqdm 显示处理进度
+
+## 三分类轻交互排序器设计思路
+
+- **特征构造**: 对每对嵌入 `(v_a, v_b)` 构造差分 `v_a - v_b`、绝对差分 `|v_a - v_b|` 与 Hadamard 积 `v_a * v_b`，拼接得到 `x ∈ R^{3d}`。  
+- **双线性交互头**: 通过低秩线性层 `U, V` 映射到 `r` 维空间，计算元素乘与求和得到主评分 `s_bilin`，捕捉两个向量的协调性。  
+- **差分特征 MLP**: 使用两层 GELU MLP 处理 `x` 得到 `s_feat`，补充更丰富的非线性差异建模。  
+- **自适应融合**: 引入可学习系数 `α, β` 与偏置 `b`，组合 `s = α·s_bilin + β·s_feat + b`。  
+- **三分类输出**: 在主评分基础上额外预测平局 logit `t`，组合 logits `[s, -s, t]`，通过 `softmax` 输出 “A 赢 / B 赢 / 平局” 概率。  
+- **训练流程**: 使用 `cross_entropy` 损失；默认 8:2 划分训练与验证集，训练过程中打印每个 epoch 的损失、准确率、均值评分，以及连续批次的概率样例与验证混淆矩阵；当验证准确率提升时保存权重。  
+- **推理与调试**: 训练完成后展示若干验证样本的概率，便于快速审查模型行为；用户可根据日志调节 `low_rank`、`mlp_hidden`、`batch_size` 等超参。
 
 ## 环境要求
 
