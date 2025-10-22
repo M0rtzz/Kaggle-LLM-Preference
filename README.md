@@ -82,6 +82,29 @@ python mlp_ranker/train_mlp_ranker.py --input dataset/train_embeddings.csv --epo
 - `--toy-samples`: toy 模式样本数，设为正数时仅加载指定条数（默认 0）
 - `--log-interval`: 训练日志打印间隔（默认 10）
 - `--device`: 指定训练设备如 `cuda:0`（默认自动选择）
+- `--class-weighted`: 是否启用类别反频次权重，缓解类别不平衡
+- `--grad-clip`: 梯度裁剪阈值，默认 1.0，可设为 0 关闭
+- `--lr-scheduler`: 学习率调度器，可选 `none`/`cosine`/`plateau`
+- `--scheduler-patience`: `plateau` 调度器触发前的耐心轮数（默认 1）
+- `--tie-hidden`: tie 分支 MLP 隐层宽度（默认 256）
+ - `--normalize`: 对输入嵌入做 L2 归一化（推荐开启）
+ - `--dropout`: MLP 与 tie head 的 dropout 比例（默认 0.1）
+ - `--random-swap-p`: 训练阶段 A/B 随机对调概率（默认 0.5）
+ - `--label-smoothing`: 交叉熵 Label Smoothing（默认 0.05）
+ - `--aux-weight`: 辅助对比损失权重（默认 0.2，0 表示关闭）
+ - `--tie-mse-weight`: 平局样本分数接近 0 的约束权重（默认 0.5）
+
+推荐命令（更稳健的默认）：
+
+```
+python mlp_ranker/train_mlp_ranker.py \
+  --input dataset/train_embeddings.csv \
+  --epochs 8 --batch-size 256 \
+  --lr 1e-3 --weight-decay 1e-4 \
+  --lr-scheduler cosine --class-weighted \
+  --normalize --dropout 0.1 --random-swap-p 0.5 \
+  --label-smoothing 0.05 --aux-weight 0.2 --tie-mse-weight 0.5
+```
 
 **process_embeddings.py 常用参数说明**:
 - `--input`: 输入的原始数据 CSV 文件路径
@@ -106,6 +129,7 @@ python mlp_ranker/train_mlp_ranker.py --input dataset/train_embeddings.csv --epo
 - **三分类输出**: 在主评分基础上额外预测平局 logit `t`，组合 logits `[s, -s, t]`，通过 `softmax` 输出 “A 赢 / B 赢 / 平局” 概率。  
 - **训练流程**: 使用 `cross_entropy` 损失；默认 8:2 划分训练与验证集，训练过程中打印每个 epoch 的损失、准确率、均值评分，以及连续批次的概率样例与验证混淆矩阵；当验证准确率提升时保存权重。  
 - **推理与调试**: 训练完成后展示若干验证样本的概率，便于快速审查模型行为；用户可根据日志调节 `low_rank`、`mlp_hidden`、`batch_size` 等超参。
+- **稳健性增强**: 训练阶段支持层归一化+双线性缩放、梯度裁剪、类别加权和可选学习率调度，并在验证阶段输出三类召回率，方便诊断类别偏差。
 
 ## 环境要求
 

@@ -51,8 +51,10 @@ class LightInteractionRanker(nn.Module):
     轻量双线性交互头，结合差分特征生成主评分。
     """
 
-    def __init__(self, d: int, low_rank: int = 128, mlp_hidden: int = 256) -> None:
+    def __init__(self, d: int, low_rank: int = 128, mlp_hidden: int = 256, normalize_inputs: bool = False, dropout: float = 0.0) -> None:
         super().__init__()
+        # 是否对输入向量做 L2 归一化（有助于稳定双线性打分的尺度）
+        self.normalize_inputs = normalize_inputs
         self.u_proj = nn.Linear(d, low_rank, bias=False)
         self.v_proj = nn.Linear(d, low_rank, bias=False)
         feature_dim = 3 * d
@@ -60,6 +62,7 @@ class LightInteractionRanker(nn.Module):
         self.mlp = nn.Sequential(
             nn.Linear(feature_dim, mlp_hidden),
             nn.GELU(),
+            nn.Dropout(dropout),
             nn.Linear(mlp_hidden, 1),
         )
         self.alpha = nn.Parameter(torch.tensor(1.0))
@@ -68,6 +71,10 @@ class LightInteractionRanker(nn.Module):
         self.bilinear_scale = 1.0 / math.sqrt(max(low_rank, 1))
 
     def forward(self, v1: torch.Tensor, v2: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        # 可选输入归一化，降低向量范数差异带来的训练不稳定
+        if self.normalize_inputs:
+            v1 = F.normalize(v1, dim=-1)
+            v2 = F.normalize(v2, dim=-1)
         h1 = self.u_proj(v1)
         h2 = self.v_proj(v2)
         score_bilinear = (h1 * h2).sum(dim=-1, keepdim=True) * self.bilinear_scale
@@ -83,11 +90,12 @@ class TernaryHead(nn.Module):
     基于主评分扩展平局 logit，输出三分类 logits。
     """
 
-    def __init__(self, d: int, tie_hidden: int = 256) -> None:
+    def __init__(self, d: int, tie_hidden: int = 256, dropout: float = 0.0) -> None:
         super().__init__()
         self.tie_head = nn.Sequential(
             nn.Linear(3 * d, tie_hidden),
             nn.GELU(),
+            nn.Dropout(dropout),
             nn.Linear(tie_hidden, 1),
         )
 
@@ -134,7 +142,7 @@ class BatchStat:
         self.total_bilinear += score_bilinear.mean().item() * batch_size
         self.total_feat += score_feat.mean().item() * batch_size
 
-    def summarize(self) -> Tuple[float, float, float, float]:
+    def summarize(self) -> Tuple[float, float, float, float, float]:
         mean_loss = self.total_loss / max(self.total_samples, 1)
         accuracy = self.total_correct / max(self.total_samples, 1)
         mean_score = self.total_scores / max(self.total_samples, 1)
@@ -216,22 +224,75 @@ def collate_batch(batch: Iterable[Tuple[torch.Tensor, torch.Tensor, int]]) -> Tu
     return v1, v2, labels
 
 
-def train_one_epoch(model: LightInteractionRanker, head: TernaryHead, loader: DataLoader, optimizer: torch.optim.Optimizer, device: torch.device, epoch: int, log_interval: int = 20) -> BatchStat:
+def train_one_epoch(
+    model: LightInteractionRanker,
+    head: TernaryHead,
+    loader: DataLoader,
+    optimizer: torch.optim.Optimizer,
+    device: torch.device,
+    epoch: int,
+    log_interval: int = 20,
+    class_weights: torch.Tensor | None = None,
+    grad_clip: float | None = None,
+    random_swap_p: float = 0.0,
+    label_smoothing: float = 0.0,
+    aux_weight: float = 0.0,
+    tie_mse_weight: float = 0.5,
+) -> BatchStat:
     """
     训练单个 epoch，并打印阶段性统计。
     """
     model.train()
     head.train()
     stat = BatchStat()
+    if class_weights is not None:
+        class_weights = class_weights.to(device)
+    params = list(model.parameters()) + list(head.parameters())
     for step, (v1, v2, labels) in enumerate(loader, start=1):
         v1 = v1.to(device)
         v2 = v2.to(device)
         labels = labels.to(device)
+        # 随机 A/B 对调增强：缓解位置偏置，并稳定 [s, -s] 的对称性
+        if random_swap_p and random_swap_p > 0.0:
+            swap_mask = (torch.rand_like(labels.float()) < random_swap_p)
+            if swap_mask.any():
+                v1_sw = v1.clone()
+                v2_sw = v2.clone()
+                v1[swap_mask] = v2_sw[swap_mask]
+                v2[swap_mask] = v1_sw[swap_mask]
+                # 非平局样本标签 0/1 互换；平局(2)保持不变
+                flip_mask = swap_mask & (labels != 2)
+                labels[flip_mask] = 1 - labels[flip_mask]
         optimizer.zero_grad()
         score, score_bilinear, score_feat = model(v1, v2)
         logits = head(v1, v2, score)
-        loss = F.cross_entropy(logits, labels)
+        ce = F.cross_entropy(
+            logits,
+            labels,
+            weight=class_weights,
+            label_smoothing=float(label_smoothing) if label_smoothing and label_smoothing > 0.0 else 0.0,
+        )
+        # 可选辅助对比损失：
+        # - 非平局(0/1)：Logistic(-y*s)，推动分数朝正确方向增大间隔
+        # - 平局(2)：MSE(s≈0)，鼓励接近零分数
+        aux = torch.tensor(0.0, device=device)
+        if aux_weight and aux_weight > 0.0:
+            s = score.squeeze(-1)
+            non_tie = (labels != 2)
+            if non_tie.any():
+                y = torch.where(labels == 0, torch.ones_like(s), -torch.ones_like(s))
+                y = y[non_tie]
+                s_nt = s[non_tie]
+                pair_loss = F.softplus(-y * s_nt).mean()
+                aux = aux + pair_loss
+            tie_mask = (labels == 2)
+            if tie_mask.any():
+                s_tie = s[tie_mask]
+                aux = aux + tie_mse_weight * (s_tie.pow(2).mean())
+        loss = ce + aux_weight * aux
         loss.backward()
+        if grad_clip and grad_clip > 0:
+            clip_grad_norm_(params, grad_clip)
         optimizer.step()
         with torch.no_grad():
             pred = logits.argmax(dim=-1)
@@ -245,7 +306,7 @@ def train_one_epoch(model: LightInteractionRanker, head: TernaryHead, loader: Da
 
 
 @torch.no_grad()
-def evaluate(model: LightInteractionRanker, head: TernaryHead, loader: DataLoader, device: torch.device, epoch: int) -> BatchStat:
+def evaluate(model: LightInteractionRanker, head: TernaryHead, loader: DataLoader, device: torch.device, epoch: int, label_smoothing: float = 0.0) -> BatchStat:
     """
     在验证集上评估，返回统计指标并输出混淆样例。
     """
@@ -261,7 +322,11 @@ def evaluate(model: LightInteractionRanker, head: TernaryHead, loader: DataLoade
         labels = labels.to(device)
         score, score_bilinear, score_feat = model(v1, v2)
         logits = head(v1, v2, score)
-        loss = F.cross_entropy(logits, labels)
+        loss = F.cross_entropy(
+            logits,
+            labels,
+            label_smoothing=float(label_smoothing) if label_smoothing and label_smoothing > 0.0 else 0.0,
+        )
         pred = logits.argmax(dim=-1)
         stat.update(loss.item(), (pred == labels).sum().item(), labels.size(0), score, score_bilinear, score_feat)
         # 确保索引与目标张量位于同一设备
@@ -273,7 +338,10 @@ def evaluate(model: LightInteractionRanker, head: TernaryHead, loader: DataLoade
     mean_loss, accuracy, _, _, _ = stat.summarize()
     print(f"[Eval  {epoch:02d}] loss={mean_loss:.4f} acc={accuracy:.3f}")
     print("  验证集混淆矩阵(行=真实,列=预测):")
-    print(confusion.cpu().numpy())
+    confusion_cpu = confusion.detach().cpu()
+    print(confusion_cpu.numpy())
+    recalls = confusion_cpu.diag().float() / confusion_cpu.sum(dim=1).clamp_min(1).float()
+    print("  类别召回:", recalls.tolist())
     print("  样例概率输出:", sample_log)
     return stat
 
@@ -291,22 +359,64 @@ def run_training(args: argparse.Namespace) -> None:
     rows = read_embedding_csv(csv_path, limit=limit)
     if not rows:
         raise RuntimeError("输入数据为空，无法训练。")
+    label_counts = [0, 0, 0]
+    for _, _, label in rows:
+        label_counts[label] += 1
     dim = rows[0][0].numel()
     print(f"加载样本 {len(rows)} 条，嵌入维度 {dim}。使用设备: {device}")
+    print(f"标签计数: {label_counts}")
     train_set, valid_set = split_dataset(rows, args.test_ratio, seed=args.seed)
     train_loader = DataLoader(train_set, batch_size=args.batch_size, shuffle=True, num_workers=0, collate_fn=collate_batch)
     valid_loader = DataLoader(valid_set, batch_size=args.batch_size, shuffle=False, num_workers=0, collate_fn=collate_batch)
-    model = LightInteractionRanker(dim, low_rank=args.low_rank, mlp_hidden=args.mlp_hidden).to(device)
-    head = TernaryHead(dim).to(device)
+    class_weights: torch.Tensor | None = None
+    if args.class_weighted:
+        total = sum(label_counts)
+        raw_weights = [total / max(c, 1) for c in label_counts]
+        class_weights = torch.tensor(raw_weights, dtype=torch.float32, device=device)
+        class_weights = class_weights / class_weights.mean().clamp_min(1e-8)
+        print("使用类别权重:", class_weights.detach().cpu().tolist())
+    model = LightInteractionRanker(
+        dim,
+        low_rank=args.low_rank,
+        mlp_hidden=args.mlp_hidden,
+        normalize_inputs=args.normalize,
+        dropout=args.dropout,
+    ).to(device)
+    head = TernaryHead(dim, tie_hidden=args.tie_hidden, dropout=args.dropout).to(device)
     optimizer = torch.optim.AdamW(list(model.parameters()) + list(head.parameters()), lr=args.lr, weight_decay=args.weight_decay)
+    scheduler: torch.optim.lr_scheduler._LRScheduler | torch.optim.lr_scheduler.ReduceLROnPlateau | None = None
+    if args.lr_scheduler == "cosine":
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
+    elif args.lr_scheduler == "plateau":
+        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, factor=0.5, patience=args.scheduler_patience, verbose=True)
     best_acc = 0.0
     for epoch in range(1, args.epochs + 1):
-        train_stat = train_one_epoch(model, head, train_loader, optimizer, device, epoch, log_interval=args.log_interval)
+        train_stat = train_one_epoch(
+            model,
+            head,
+            train_loader,
+            optimizer,
+            device,
+            epoch,
+            log_interval=args.log_interval,
+            class_weights=class_weights,
+            grad_clip=args.grad_clip,
+            random_swap_p=args.random_swap_p,
+            label_smoothing=args.label_smoothing,
+            aux_weight=args.aux_weight,
+            tie_mse_weight=args.tie_mse_weight,
+        )
         train_loss, train_acc, train_score, train_bilin, train_feat = train_stat.summarize()
-        print(f"[Train {epoch:02d}] loss={train_loss:.4f} acc={train_acc:.3f} "
+        current_lr = optimizer.param_groups[0]["lr"]
+        print(f"[Train {epoch:02d}] loss={train_loss:.4f} acc={train_acc:.3f} lr={current_lr:.2e} "
               f"score_mean={train_score:.4f} bilin_mean={train_bilin:.4f} feat_mean={train_feat:.4f}")
-        eval_stat = evaluate(model, head, valid_loader, device, epoch)
-        _, eval_acc, _, _, _ = eval_stat.summarize()
+        eval_stat = evaluate(model, head, valid_loader, device, epoch, label_smoothing=args.label_smoothing)
+        eval_loss, eval_acc, _, _, _ = eval_stat.summarize()
+        if scheduler is not None:
+            if isinstance(scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
+                scheduler.step(eval_loss)
+            else:
+                scheduler.step()
         if eval_acc > best_acc:
             best_acc = eval_acc
             torch.save(
@@ -368,6 +478,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--device", type=str, default=None, help="指定训练设备，如 cuda:0")
     parser.add_argument("--toy-samples", type=int, default=0, help="toy 模式使用的样本条数，0 表示完整数据")
     parser.add_argument("--log-interval", type=int, default=10, help="训练日志打印间隔")
+    parser.add_argument("--class-weighted", action="store_true", help="是否按类别频次反比设定交叉熵权重")
+    parser.add_argument("--grad-clip", type=float, default=1.0, help="梯度裁剪阈值，<=0 表示关闭")
+    parser.add_argument("--lr-scheduler", type=str, default="none", choices=["none", "cosine", "plateau"], help="学习率调度策略")
+    parser.add_argument("--scheduler-patience", type=int, default=1, help="ReduceLROnPlateau 的耐心轮数")
+    parser.add_argument("--tie-hidden", type=int, default=256, help="tie 分支 MLP 隐层宽度")
+    # 稳健性与泛化增强选项
+    parser.add_argument("--normalize", action="store_true", help="对输入嵌入做 L2 归一化")
+    parser.add_argument("--dropout", type=float, default=0.1, help="MLP 与 tie head 的 dropout 比例")
+    parser.add_argument("--random-swap-p", type=float, default=0.5, help="训练时 A/B 随机对调概率（仅训练集）")
+    parser.add_argument("--label-smoothing", type=float, default=0.05, help="交叉熵的 label smoothing 系数")
+    parser.add_argument("--aux-weight", type=float, default=0.2, help="辅助对比损失权重（0 关闭）")
+    parser.add_argument("--tie-mse-weight", type=float, default=0.5, help="平局样本分数接近 0 的约束权重")
     return parser.parse_args()
 
 
@@ -383,11 +505,23 @@ def run_toy_demo(dim: int = 16) -> None:
     labels = torch.randint(0, 3, (size,), dtype=torch.long)
     dataset = EmbeddingDataset([(a, b, int(l.item())) for a, b, l in zip(v1, v2, labels)])
     loader = DataLoader(dataset, batch_size=16, shuffle=True, collate_fn=collate_batch)
-    model = LightInteractionRanker(dim, low_rank=8, mlp_hidden=32)
-    head = TernaryHead(dim)
+    model = LightInteractionRanker(dim, low_rank=8, mlp_hidden=32, normalize_inputs=True, dropout=0.1)
+    head = TernaryHead(dim, tie_hidden=64, dropout=0.1)
     optimizer = torch.optim.AdamW(list(model.parameters()) + list(head.parameters()), lr=1e-3)
     for epoch in range(1, 3):
-        stat = train_one_epoch(model, head, loader, optimizer, torch.device("cpu"), epoch, log_interval=2)
+        stat = train_one_epoch(
+            model,
+            head,
+            loader,
+            optimizer,
+            torch.device("cpu"),
+            epoch,
+            log_interval=2,
+            grad_clip=1.0,
+            random_swap_p=0.5,
+            label_smoothing=0.05,
+            aux_weight=0.2,
+        )
         loss, acc, _, _, _ = stat.summarize()
         print(f"[Toy Train {epoch}] loss={loss:.4f} acc={acc:.3f}")
 
