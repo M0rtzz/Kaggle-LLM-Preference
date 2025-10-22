@@ -1,6 +1,13 @@
 #!/usr/bin/env python3
 """
-处理 train.csv 数据集，提取 embedding 向量
+处理 train.csv 数据集，提取三类 embedding 向量：
+- embedding_prompt: 仅对 prompt 编码
+- embedding_a: 仅对 response_a 编码
+- embedding_b: 仅对 response_b 编码
+
+说明：
+- 旧版脚本将 prompt 与 response 拼接编码，导致 a/b 相似度过高。
+- 新版改为分别编码，并在下游模型中以差分交互构造特征（见 mlp_ranker）。
 """
 
 import pandas as pd
@@ -13,7 +20,7 @@ from openai import OpenAI
 
 
 def init_dashscope_client():
-    """初始化 DashScope API 客户端（使用 Qwen3-Embedding-8B API）"""
+    """初始化 DashScope API 客户端（使用 DashScope 兼容接口）"""
     # 从环境变量读取 API 配置
     api_base = os.getenv(
         'DASHSCOPE_API_BASE',
@@ -39,7 +46,7 @@ def init_dashscope_client():
 
 
 def parse_prompt(prompt_str):
-    """解析 prompt 字段（JSON 数组）并拼接成字符串"""
+    """解析 prompt 字段（JSON 数组）并拼接成字符串。"""
     try:
         prompt_list = json.loads(prompt_str)
         if isinstance(prompt_list, list):
@@ -49,9 +56,9 @@ def parse_prompt(prompt_str):
         return str(prompt_str)
 
 
-def get_embedding(text, client, model_name="text-embedding-v4"):
+def get_embedding(text, client, model_name: str = "text-embedding-v4"):
     """
-    通过 DashScope API 获取文本的 embedding 向量
+    通过 DashScope API 获取文本的 embedding 向量。
 
     Args:
         text: 输入文本
@@ -59,7 +66,7 @@ def get_embedding(text, client, model_name="text-embedding-v4"):
         model_name: 使用的模型
 
     Returns:
-        numpy array，embedding 向量（维度 2048)
+        numpy array，embedding 向量（维度 2048）
     """
     try:
         response = client.embeddings.create(
@@ -75,12 +82,33 @@ def get_embedding(text, client, model_name="text-embedding-v4"):
         raise RuntimeError(f"调用 embedding API 失败: {e}")
 
 
-def load_checkpoint(output_file):
-    """加载已处理的数据，返回已处理的 ID 集合"""
+def load_checkpoint(output_file: str):
+    """加载断点信息。
+
+    返回:
+        processed_ids: 已处理的 id 集合
+        df: 已有输出（仅用于信息或调试）
+
+    说明：
+    - 新版输出包含列：embedding_prompt, embedding_a, embedding_b
+    - 若检测到旧版输出（缺少 embedding_prompt），将直接报错并提示更换输出路径
+    """
     if not os.path.exists(output_file):
-        # 预期输出列：新增 winner 三列
-        return set(), pd.DataFrame(columns=['id', 'embedding_a', 'embedding_b',
-                                            'winner_model_a', 'winner_model_b', 'winner_tie'])
+        cols = [
+            'id', 'embedding_prompt', 'embedding_a', 'embedding_b',
+            'winner_model_a', 'winner_model_b', 'winner_tie'
+        ]
+        return set(), pd.DataFrame(columns=cols)
+
+    # 仅读取表头判断格式
+    header_df = pd.read_csv(output_file, nrows=0)
+    cols = header_df.columns.tolist()
+    if 'embedding_prompt' not in cols:
+        raise ValueError(
+            "检测到旧版输出文件格式（缺少列 embedding_prompt）。\n"
+            "新版脚本会输出三向量格式：embedding_prompt/embedding_a/embedding_b。\n"
+            "请删除或更换旧文件路径，例如: --output dataset/train_embeddings_v2.csv"
+        )
 
     df = pd.read_csv(output_file)
     processed_ids = set(df['id'].values)
@@ -98,9 +126,16 @@ def string_to_embedding(embedding_str):
     return np.array([float(x) for x in embedding_str.split()])
 
 
-def process_embeddings(input_file, output_file, batch_size=100, test_mode=False, test_rows=3, model_name="text-embedding-v4"):
+def process_embeddings(
+    input_file: str,
+    output_file: str,
+    batch_size: int = 100,
+    test_mode: bool = False,
+    test_rows: int = 3,
+    model_name: str = "text-embedding-v4",
+):
     """
-    处理数据集并生成 embeddings（使用 API）
+    处理数据集并生成三类 embeddings（使用 DashScope API）。
 
     Args:
         input_file: 输入的 CSV 文件路径
@@ -124,7 +159,7 @@ def process_embeddings(input_file, output_file, batch_size=100, test_mode=False,
 
     print(f"总数据量: {len(df_input)} 条")
 
-    # 加载断点
+    # 加载断点（若为旧版文件会报错并提示用户更换输出路径）
     processed_ids, df_output = load_checkpoint(output_file)
 
     # 筛选出未处理的数据
@@ -149,26 +184,25 @@ def process_embeddings(input_file, output_file, batch_size=100, test_mode=False,
         idx = df_todo.index[i]
         row = df_todo.iloc[i]
         try:
-            # 解析 prompt
+            # 解析文本
             prompt = parse_prompt(row['prompt'])
             response_a = str(row['response_a'])
             response_b = str(row['response_b'])
 
-            # 拼接文本
-            text_a = prompt + " " + response_a
-            text_b = prompt + " " + response_b
-
-            # 生成 embeddings（通过 API）
-            embedding_a = get_embedding(text_a, client, model_name)
-            embedding_b = get_embedding(text_b, client, model_name)
+            # 分开编码：prompt / a / b
+            embedding_prompt = get_embedding(prompt, client, model_name)
+            embedding_a = get_embedding(response_a, client, model_name)
+            embedding_b = get_embedding(response_b, client, model_name)
 
             # 转换为字符串
+            embedding_prompt_str = embedding_to_string(embedding_prompt)
             embedding_a_str = embedding_to_string(embedding_a)
             embedding_b_str = embedding_to_string(embedding_b)
 
             # 添加到临时结果（包含标签列）
             temp_results.append({
                 'id': row['id'],
+                'embedding_prompt': embedding_prompt_str,
                 'embedding_a': embedding_a_str,
                 'embedding_b': embedding_b_str,
                 'winner_model_a': row.get('winner_model_a', None),
@@ -179,15 +213,8 @@ def process_embeddings(input_file, output_file, batch_size=100, test_mode=False,
             # 每处理 batch_size 条数据保存一次
             if len(temp_results) >= batch_size:
                 df_temp = pd.DataFrame(temp_results)
-                # 若目标文件已存在，按其列顺序追加，避免列不一致
+                # 若目标文件已存在，需保证模式为“新版三向量格式”；load_checkpoint已校验
                 if os.path.exists(output_file):
-                    try:
-                        existing_cols = pd.read_csv(output_file, nrows=0).columns.tolist()
-                        # 仅当现有列是临时结果子集时进行重排
-                        if all(col in df_temp.columns for col in existing_cols):
-                            df_temp = df_temp[existing_cols]
-                    except Exception:
-                        pass
                     df_temp.to_csv(output_file, mode='a', header=False, index=False)
                 else:
                     df_temp.to_csv(output_file, mode='w', header=True, index=False)
@@ -203,12 +230,6 @@ def process_embeddings(input_file, output_file, batch_size=100, test_mode=False,
     if len(temp_results) > 0:
         df_temp = pd.DataFrame(temp_results)
         if os.path.exists(output_file):
-            try:
-                existing_cols = pd.read_csv(output_file, nrows=0).columns.tolist()
-                if all(col in df_temp.columns for col in existing_cols):
-                    df_temp = df_temp[existing_cols]
-            except Exception:
-                pass
             df_temp.to_csv(output_file, mode='a', header=False, index=False)
         else:
             df_temp.to_csv(output_file, mode='w', header=True, index=False)

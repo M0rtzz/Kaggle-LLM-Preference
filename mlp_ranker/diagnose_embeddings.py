@@ -584,6 +584,15 @@ def run_diagnosis(args: argparse.Namespace) -> None:
         raise FileNotFoundError(f"未找到输入文件: {csv_path}")
 
     print(f"加载数据: {csv_path}")
+    # 新版三向量格式（已放弃旧版），仅用于提示
+    try:
+        import pandas as _pd
+        _header = _pd.read_csv(csv_path, nrows=0).columns.tolist()
+        is_triplet = ('embedding_prompt' in _header)
+        if not is_triplet:
+            raise ValueError("输入CSV不含 embedding_prompt（已放弃旧版文件）")
+    except Exception as e:
+        raise
     rows = read_embedding_csv(csv_path, limit=args.limit)
 
     if not rows:
@@ -597,6 +606,8 @@ def run_diagnosis(args: argparse.Namespace) -> None:
     print(f"\n样本总数: {len(rows)}")
     print(f"标签分布: A赢={label_counts[0]}, B赢={label_counts[1]}, 平局={label_counts[2]}")
     print(f"嵌入维度: {rows[0][0].numel()}")
+    if is_triplet:
+        print("输入策略: 正交去投影 v = e_answer - (e_answer·p_hat) p_hat, p_hat = e_p/||e_p||")
 
     # 运行各项分析
     analyze_cosine_similarity(rows)

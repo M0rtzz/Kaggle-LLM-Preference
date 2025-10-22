@@ -1,9 +1,9 @@
 """
-二分类+置信度建模的损失函数。
+损失函数集合。
 
-核心设计理念：
-1. 非平局样本：加权二分类损失（置信度越高，错误惩罚越大）
-2. 平局样本：正则化损失（鼓励低置信度 + 分数接近0）
+包含：
+1) 旧版：BinaryRankingLoss / FocalBinaryRankingLoss（分数+置信度）
+2) 新版：TwoHeadLoss（先判平局，再判胜负的双头）
 """
 
 from __future__ import annotations
@@ -163,6 +163,75 @@ class BinaryRankingLoss(nn.Module):
         metrics['total_loss'] = total_loss.item()
 
         return total_loss, metrics
+
+
+class TwoHeadLoss(nn.Module):
+    """
+    双头损失：
+    - tie头：二分类（tie vs non-tie）BCEWithLogitsLoss
+    - winner头：仅在非平局样本上进行A/B二分类CrossEntropyLoss
+
+    总损失：L = λ_tie * L_tie + λ_win * L_win
+
+    可选：winner类不均衡时的类别权重（weights长度2，顺序为[A,B]）。
+    """
+
+    def __init__(
+        self,
+        tie_weight: float = 1.0,
+        win_weight: float = 1.0,
+        class_weights: torch.Tensor | None = None,
+        tie_pos_weight: torch.Tensor | None = None,
+    ) -> None:
+        super().__init__()
+        self.tie_weight = float(tie_weight)
+        self.win_weight = float(win_weight)
+        # 简化处理：直接保存为属性（已在调用处放置到正确device）。
+        self.class_weights = class_weights
+        # 平局头BCE正类权重（平局=1）
+        self.tie_pos_weight = tie_pos_weight
+
+    def forward(
+        self,
+        tie_logit: torch.Tensor,
+        winner_logits: torch.Tensor,
+        label: torch.Tensor,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        """计算双头损失。
+
+        参数:
+            tie_logit: [B,1] 平局logit
+            winner_logits: [B,2] A/B胜负logits
+            label: [B] 0=A赢, 1=B赢, 2=平局
+        返回:
+            (loss, metrics)
+        """
+        device = winner_logits.device
+        metrics: dict[str, float] = {}
+
+        # 1) tie头（tie=1, non-tie=0）
+        tie_target = (label == 2).float().unsqueeze(-1)  # [B,1]
+        if self.tie_pos_weight is not None:
+            bce = nn.BCEWithLogitsLoss(pos_weight=self.tie_pos_weight)
+            tie_loss = bce(tie_logit, tie_target)
+        else:
+            tie_loss = F.binary_cross_entropy_with_logits(tie_logit, tie_target)
+        metrics['tie_loss'] = tie_loss.item()
+
+        # 2) winner头（仅非平局样本）
+        non_tie = (label != 2)
+        if non_tie.any():
+            y_win = label[non_tie].long()  # 0 or 1
+            logits_win = winner_logits[non_tie]
+            win_loss = F.cross_entropy(logits_win, y_win, weight=self.class_weights)
+            metrics['win_loss'] = win_loss.item()
+        else:
+            win_loss = torch.tensor(0.0, device=device)
+            metrics['win_loss'] = 0.0
+
+        total = self.tie_weight * tie_loss + self.win_weight * win_loss
+        metrics['total_loss'] = total.item()
+        return total, metrics
 
 
 class FocalBinaryRankingLoss(BinaryRankingLoss):

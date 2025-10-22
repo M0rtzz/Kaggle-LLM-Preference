@@ -1,376 +1,406 @@
-# MLP Ranker：二分类+置信度建模
+# MLP Ranker：多方案排序器架构库
 
-轻量级LLM响应排序器，使用**二分类+不确定性建模**架构，解决三分类训练不稳定问题。
+轻量级LLM响应排序器，提供**三种渐进式架构方案**，从经典三分类演进到现代两阶段判别。
 
 ---
 
-## 核心思想
+## 架构方案总览
 
-### 问题重新定义
+本项目实现了三种排序器架构，记录了从问题发现到解决的完整探索过程：
 
-原三分类问题：
-- 类别0：A赢
-- 类别1：B赢
-- 类别2：平局
+### 方案对比表
 
-**问题**：平局不是A/B的中间状态，而是"难以区分"的体现。用独立类别建模会导致：
-1. 决策边界模糊
-2. 训练不稳定（梯度爆炸）
-3. 模型倾向于预测多数类
+| 方案 | 文件 | 核心思想 | 稳定性 | 平局召回 | 推荐场景 |
+|------|------|---------|--------|---------|---------|
+| 双头输出 | `train_mlp_ranker.py` | Tie头+Winner头解耦 | ⭐⭐⭐⭐ | ⭐⭐⭐ | **默认推荐** |
+| 两阶段 | `train_two_stage_ranker.py` | TieNet+WinnerNet分离训练 | ⭐⭐⭐⭐⭐ | ⭐⭐⭐⭐ | 追求极致性能 |
+| 二分类+不确定性 | `train_binary_with_uncertainty.py` | 利用模型不确定性 | ⭐⭐⭐ | ⭐⭐ | 快速实验 |
 
-### 新架构
+---
 
-**二分类+置信度建模**：
+## 方案1：双头输出排序器（默认推荐）
 
-```
-score ∈ ℝ:      偏好分数（正数=A赢，负数=B赢）
-confidence ∈ [0,1]:  置信度（高=明确结果，低=平局）
-```
+**文件**：`train_mlp_ranker.py`
+
+### 核心思想
+
+将三分类问题解耦为两个独立的二分类任务：
+- **Tie头**：判定是否为平局（tie vs non-tie）
+- **Winner头**：判定A/B谁赢（A wins vs B wins）
 
 **推理逻辑**：
 ```python
-if confidence < threshold:
+tie_prob = sigmoid(tie_logit)
+if tie_prob >= threshold:
     预测 = 平局
 else:
-    预测 = A赢 if score > 0 else B赢
+    预测 = argmax(winner_logits)  # 0=A赢, 1=B赢
 ```
 
-**优势**：
-- 数学语义清晰：平局 = 不确定性
-- 训练稳定：二分类优化更容易
-- 可解释性强：置信度直接反映预测可靠性
+### 优势
+- ✅ 任务解耦清晰，训练稳定
+- ✅ 平局特征与胜负特征可分别优化
+- ✅ 支持Top-K特征选择和方向先验
+- ✅ 阈值可调优，支持温度校准
 
----
+### 架构详解
 
-## 架构详解
-
-### 模型组件（`models.py`）
-
-#### 1. **Low-rank Bilinear交互**
+#### Tie头特征（相似度+统计）
 ```
-s_bilinear = v1^T (U @ V^T) v2 / √r
+输入: [cos, L2, L2², L1, L∞, 范数比率, 偏度, 峰度, 稀疏度, ...]
+输出: tie_logit ∈ ℝ
 ```
-- 捕捉嵌入空间的二阶交互模式
-- 低秩分解减少参数：d² → 2d×r
 
-#### 2. **Score MLP**
-```
-输入: [v1-v2, |v1-v2|, v1⊙v2]  (差分特征)
-输出: score ∈ ℝ
-```
-- 预测A vs B的偏好分数
-
-#### 3. **Confidence MLP**
+#### Winner头特征（差分）
 ```
 输入: [v1-v2, |v1-v2|, v1⊙v2]
-输出: confidence ∈ [0,1]  (Sigmoid激活)
-```
-- 预测预测的可靠性
-
-### 损失函数（`losses.py`）
-
-#### 总损失
-```
-ℒ = ℒ_ranking + λ₁·ℒ_tie_conf + λ₂·ℒ_tie_score
+输出: winner_logits ∈ ℝ²
 ```
 
-#### 组件说明
+### 训练命令
 
-1. **非平局样本**（label=0或1）
-   ```python
-   # 加权二分类交叉熵
-   y_binary = (label == 0).float()  # A赢=1, B赢=0
-   bce = F.binary_cross_entropy_with_logits(score, y_binary)
-
-   # 置信度越高，错误惩罚越大
-   weight = min_weight + (1 - min_weight) * confidence
-   ℒ_ranking = (weight * bce).mean()
-   ```
-
-2. **平局样本**（label=2）
-   ```python
-   # 鼓励低置信度
-   ℒ_tie_conf = confidence[tie_mask].mean()
-
-   # 鼓励分数接近0
-   ℒ_tie_score = score[tie_mask]^2.mean()
-   ```
-
-#### Focal Loss变种
-
-对困难样本施加更大惩罚：
-```python
-focal_weight = (1 - p_correct)^gamma
-ℒ = focal_weight * bce
-```
-
----
-
-## 使用指南
-
-### 训练
-
-#### 基础训练
 ```bash
-cd mlp_ranker
-
-# Toy测试（快速验证）
-python train_mlp_ranker.py --toy-samples 512 --epochs 5 --normalize
+# 快速测试
+python mlp_ranker/train_mlp_ranker.py --toy-samples 512 --epochs 5 --normalize
 
 # 完整训练
-python train_mlp_ranker.py \
+python mlp_ranker/train_mlp_ranker.py \
   --input ../dataset/train_embeddings.csv \
-  --epochs 10 \
-  --batch-size 256 \
-  --lr 5e-4 \
-  --normalize \
-  --confidence-threshold 0.6
+  --epochs 15 --batch-size 256 \
+  --lr 5e-4 --normalize \
+  --use-topk-features --top-k 512 \
+  --tie-threshold 0.6
 ```
 
-#### 重要参数
+---
 
-**模型参数**：
-- `--low-rank 128`：Bilinear低秩维度
-- `--mlp-hidden 256`：Score MLP隐层宽度
-- `--confidence-hidden 128`：Confidence MLP隐层宽度
-- `--normalize`：**强烈推荐**，对输入做L2归一化
+## 方案2：两阶段排序器（高级优化）
 
-**训练参数**：
-- `--lr 5e-4`：学习率（默认5e-4，比三分类版本低）
-- `--grad-clip 0.5`：梯度裁剪（防止爆炸）
-- `--dropout 0.2`：Dropout比例
-- `--random-swap-p 0.5`：A/B随机对调概率（数据增强）
+**文件**：`train_two_stage_ranker.py`
+
+### 核心思想
+
+**独立训练**两个专用网络，联合推理：
+- **TieNet**：专注平局判定，仅使用相似度特征
+- **WinnerNet**：专注胜负判定，使用完整差分特征
+- **训练策略**：先预热TieNet，再训练WinnerNet
+
+### 增强特性
+
+1. **PCGrad梯度冲突抑制**：处理多损失项梯度冲突
+2. **Focal Loss**：自动关注困难样本
+3. **近边界优先采样**：重点训练判别困难的样本
+4. **温度校准**：后验概率校准，提升可靠性
+5. **占比对齐阈值**：自动调优平局判定阈值
+
+### TieNet特征（极简相似度）
+
+```python
+features = [
+    cos_sim,           # 余弦相似度
+    l2_norm,           # L2距离
+    l2_squared,        # L2²
+    # 白化差分增强特征
+    whitened_l2,       # 白化后L2
+    whitened_l1,       # 白化后L1
+    whitened_linf,     # 白化后L∞
+    frac_small,        # 小差分比例
+]
+```
+
+### WinnerNet特征（标准差分）
+
+```python
+features = [v1-v2, |v1-v2|, v1⊙v2]  # 3d维度
+```
+
+### 训练命令
+
+```bash
+# 完整训练（推荐配置）
+python mlp_ranker/train_two_stage_ranker.py \
+  --input ../dataset/train_embeddings.csv \
+  --epochs 15 --batch-size 256 \
+  --lr 5e-4 --normalize \
+  --use-pcgrad \
+  --calibrate-tie \
+  --auto-tie-threshold acc \
+  --near-boundary-sampling
+
+# 激进优化（需更强GPU）
+python mlp_ranker/train_two_stage_ranker.py \
+  --epochs 20 --mlp-hidden 512 \
+  --tie-focal-gamma 2.0 \
+  --lambda-auc 1.0 \
+  --lambda-consistency 0.8
+```
+
+### 关键参数
 
 **损失函数**：
-- `--tie-conf-weight 1.0`：平局置信度损失权重
-- `--tie-score-weight 0.5`：平局分数损失权重
-- `--use-focal`：使用Focal Loss（处理困难样本）
+- `--tie-focal-gamma 1.8`：Focal Loss聚焦参数
+- `--lambda-auc 0.7`：pairwise AUC损失权重
+- `--lambda-consistency 0.5`：margin一致性正则权重
+- `--use-pcgrad`：启用PCGrad（默认开启）
 
-**推理参数**：
-- `--confidence-threshold 0.6`：平局判定阈值（可调优）
+**采样策略**：
+- `--near-boundary-sampling`：近边界优先采样（默认开启）
+- `--near-frac 0.3`：近边界样本比例
+- `--near-ratio 2.0`：近边界过采样倍数
 
-### 分析诊断
+**阈值调优**：
+- `--auto-tie-threshold acc`：自动采用验证集最佳阈值
+- `--calibrate-tie`：温度校准（默认开启）
+- `--tie-rate-tolerance 0.08`：占比偏差容忍度
 
-训练后运行分析工具：
+---
+
+## 方案3：二分类+不确定性建模（实验性）
+
+**文件**：`train_binary_with_uncertainty.py`
+
+### 核心思想
+
+**只训练二分类器** P(A wins)，利用模型的自然不确定性推断平局：
+- 训练：仅在非平局样本上训练BCE
+- 推理：若 P ∈ (threshold_low, threshold_high) 则判定为平局
+
+**推理逻辑**：
+```python
+prob_a_wins = sigmoid(logit)
+if threshold_low < prob_a_wins < threshold_high:
+    预测 = 平局  # 不确定区间
+elif prob_a_wins >= threshold_high:
+    预测 = A赢
+else:
+    预测 = B赢
+```
+
+### 优势与局限
+
+**优势**：
+- ✅ 不强制学习平局特征，避免过拟合
+- ✅ 训练简单，收敛快
+- ✅ 适合平局样本稀疏的场景
+
+**局限**：
+- ❌ 平局召回率依赖模型校准质量
+- ❌ 阈值敏感度高，需要仔细调优
+- ❌ 无法显式建模平局的判别特征
+
+### 训练命令
 
 ```bash
-python analyze_binary.py \
-  --model-path light_ranker.pt \
+# 玩具测试
+python mlp_ranker/train_binary_with_uncertainty.py \
+  --toy-samples 512 --epochs 5
+
+# 完整训练
+python mlp_ranker/train_binary_with_uncertainty.py \
   --input ../dataset/train_embeddings.csv \
-  --confidence-threshold 0.6
+  --epochs 15 --batch-size 256 \
+  --lr 1e-4 \
+  --tie-threshold-low 0.45 \
+  --tie-threshold-high 0.55 \
+  --calibrate-temp
 ```
 
-**输出内容**：
-1. 分置信度区间精度（0-0.3, 0.3-0.5, ...）
-2. 分分数区间精度（验证score的判别力）
-3. 平局样本置信度分布（诊断平局建模质量）
-4. 阈值敏感性分析（寻找最优threshold）
+### 关键参数
+
+- `--tie-threshold-low 0.45`：平局下界（P < low → B赢）
+- `--tie-threshold-high 0.55`：平局上界（P > high → A赢）
+- `--label-smoothing 0.2`：标签平滑，防止过拟合
+- `--tie-loss-weight 0.1`：平局样本MSE损失权重
+- `--calibrate-temp`：温度校准（默认开启）
 
 ---
 
-## 超参数调优建议
+---
 
-### 稳定性优先（首次训练）
+## 通用组件说明
 
+以下组件在所有三个方案中复用：
+
+### 数据处理（`train_*.py`）
+
+**CSV格式要求**：
+```csv
+id,embedding_a,embedding_b,winner_model_a,winner_model_b,winner_tie
+1,"0.1 0.2 ...","0.3 0.4 ...",1,0,0
+```
+
+**特征增强**：
+- L2归一化（`--normalize`，强烈推荐）
+- Top-K特征选择（`--use-topk-features --top-k 512`）
+- 方向先验（`--use-direction-prior`）
+
+### 共享超参数
+
+**训练**：
+- `--epochs 15`：训练轮数
+- `--batch-size 256`：批次大小
+- `--lr 5e-4`：学习率
+- `--weight-decay 1e-3`：权重衰减
+- `--grad-clip 0.5`：梯度裁剪
+- `--random-swap-p 0.5`：A/B随机对调概率
+
+**模型**：
+- `--mlp-hidden 256`：MLP隐层宽度
+- `--dropout 0.2`：Dropout比例
+- `--normalize`：L2归一化（必须开启）
+
+**评估**：
+- `--test-ratio 0.2`：验证集占比（80/20分割）
+- `--symmetrize-eval`：验证时A/B对调集成
+
+---
+
+## 快速开始指南
+
+### 1. 选择方案
+
+**首次使用**：推荐方案1（双头输出）
 ```bash
-python train_mlp_ranker.py \
-  --lr 3e-4 \           # 更低学习率
-  --grad-clip 0.3 \     # 更强梯度裁剪
-  --normalize \         # 必须开启
-  --dropout 0.3 \       # 更强正则化
-  --weight-decay 1e-3
+python mlp_ranker/train_mlp_ranker.py --toy-samples 512 --epochs 5 --normalize
 ```
 
-### 精度优化（稳定后）
-
+**追求性能**：尝试方案2（两阶段）
 ```bash
-# 增大模型容量
---low-rank 256 \
---mlp-hidden 512 \
---confidence-hidden 256
-
-# 调整损失权重
---tie-conf-weight 1.5 \    # 加大平局置信度约束
---tie-score-weight 0.3 \   # 放松分数约束
-
-# 使用Focal Loss
---use-focal \
---focal-gamma 2.0
+python mlp_ranker/train_two_stage_ranker.py --toy-samples 512 --epochs 5
 ```
 
-### 阈值调优
-
-运行Grid Search：
+**快速实验**：方案3（二分类+不确定性）
 ```bash
-for thresh in 0.4 0.5 0.6 0.7 0.8; do
-  python analyze_binary.py \
-    --confidence-threshold $thresh \
-    | grep "总体精度"
-done
+python mlp_ranker/train_binary_with_uncertainty.py --toy-samples 512 --epochs 5
 ```
 
-选择验证精度最高的阈值。
+### 2. 完整训练
 
----
+确认Toy测试通过后，使用完整数据：
+```bash
+# 方案1
+python mlp_ranker/train_mlp_ranker.py \
+  --input ../dataset/train_embeddings.csv \
+  --epochs 15 --batch-size 256 --normalize
 
-## 训练日志示例
+# 方案2
+python mlp_ranker/train_two_stage_ranker.py \
+  --input ../dataset/train_embeddings.csv \
+  --epochs 15 --batch-size 256 --normalize
 
-**健康的训练日志应该显示**：
-
-```
-[Epoch 01 Step 0010] loss=0.8234 acc=0.456
-  样例: pred=[0, 1, 2], true=[0, 1, 2]
-  置信度=['0.723', '0.812', '0.234'], 分数=['1.234', '-0.823', '0.045']
-
-[Train 01] loss=0.7845 acc=0.448 lr=5.00e-04
-  组件损失: ranking=0.6234, tie_conf=0.1234, tie_score=0.0377
-
-[Eval  01] loss=0.7123 acc=0.461
-  非平局置信度均值: 0.752
-  平局置信度均值: 0.287       <- 显著低于非平局，说明学到了不确定性
-  混淆矩阵(行=真实,列=预测):
-[[3234  456  323]      <- A赢样本主要预测为A赢
- [ 512 3445  374]      <- B赢样本主要预测为B赢
- [ 823  745 1985]]     <- 平局样本有一定召回率
-  类别召回: A赢=0.806, B赢=0.807, 平局=0.559
+# 方案3
+python mlp_ranker/train_binary_with_uncertainty.py \
+  --input ../dataset/train_embeddings.csv \
+  --epochs 15 --batch-size 256
 ```
 
-**异常信号**：
-- 平局置信度均值 > 0.5：模型未学到不确定性
-- 平局召回率 < 0.1：阈值过高或损失权重不合理
-- Loss暴涨：梯度爆炸，需要降低学习率或增强裁剪
+### 3. 性能对比
+
+训练完所有方案后，比较验证集指标：
+- **三分类准确率**
+- **平局召回率**
+- **训练稳定性**（loss曲线）
 
 ---
 
-## 文件说明
-
-### 核心模块
-- `models.py`：`BinaryRankerWithUncertainty`模型定义
-- `losses.py`：`BinaryRankingLoss` 和 `FocalBinaryRankingLoss`
-- `train_mlp_ranker.py`：主训练脚本
-- `analyze_binary.py`：诊断分析工具
-
-### 备份文件
-- `train_mlp_ranker_ternary_backup.py`：原三分类版本（保留作参考）
-
----
-
-## 预期性能
-
-| 指标 | 三分类版本 | 二分类+置信度 |
-|------|-----------|--------------|
-| 验证精度 | ~35% | **> 45%** |
-| 训练稳定性 | 差（loss暴涨） | **稳定** |
-| 平局召回率 | ~0% | **> 20%** |
-| A/B召回率 | 不均衡 | **均衡(>60%)** |
-
----
-
-## 故障排查
+## 故障排查（通用）
 
 ### 问题1：训练loss暴涨
+
+**症状**：loss从0.x突然跳到10+或NaN
 
 **原因**：梯度爆炸
 
 **解决方案**：
 ```bash
---lr 1e-4 \           # 降低学习率
---grad-clip 0.3 \     # 加强梯度裁剪
---normalize \         # 强制输入归一化
+--lr 1e-4          # 降低学习率
+--grad-clip 0.3    # 加强梯度裁剪
+--normalize        # 强制输入归一化
 ```
 
 ### 问题2：平局召回率为0
 
-**原因**：置信度阈值过高或模型未学到不确定性
+**症状**：混淆矩阵第3行全是0
 
-**诊断**：
-```bash
-python analyze_binary.py
-# 检查 "平局置信度均值" 是否显著低于 "非平局置信度均值"
-```
+**原因**：
+1. 阈值过高（方案1/2）
+2. 阈值区间过窄（方案3）
+3. 模型未学到平局特征
 
 **解决方案**：
-- 调低threshold（0.6 → 0.5）
-- 增大`--tie-conf-weight`（1.0 → 1.5）
+- 方案1/2：降低`--tie-threshold`（0.6 → 0.5）
+- 方案3：扩大阈值区间（0.45-0.55 → 0.40-0.60）
+- 检查训练日志中的平局样本统计
 
-### 问题3：精度仍 < 40%
+### 问题3：精度 < 40%
+
+**症状**：三个方案精度都很低
 
 **原因**：嵌入质量不足
 
 **诊断**：
 ```python
 # 计算余弦相似度baseline
-import torch
-cos_sim = F.cosine_similarity(v1, v2)
-# 如果无法通过cos_sim区分A/B赢，说明嵌入问题
+import torch.nn.functional as F
+cos_sim = F.cosine_similarity(emb_a, emb_b, dim=1)
+# 如果cos_sim无法区分A/B赢，说明嵌入问题
 ```
 
 **解决方案**：
-- 换更强的Embedding模型（BGE-M3、GTE-Large）
-- Fine-tune Qwen3-Embedding
+1. 换更强的Embedding模型（BGE-M3、GTE-Large）
+2. Fine-tune Qwen3-Embedding
+3. 尝试不同的prompt拼接方式
 
 ---
 
-## 理论背景
+## 理论基础与设计哲学
 
-### 为什么二分类+置信度更优？
+### 为什么解耦平局判定？
 
-#### 数学角度
-三分类softmax假设：
+**三分类的问题**：
 ```
-P(平局) 独立于 P(A赢) 和 P(B赢)
+P(A赢), P(B赢), P(平局) 相互独立
 ```
-
-但实际上：
+这个假设**不成立**！因为：
 ```
 平局 ⟺ 难以区分A和B
-     ⟺ P(A赢) ≈ P(B赢) ≈ 0.5
+     ⟺ P(A赢) ≈ P(B赢)
      ⟺ 不确定性高
 ```
 
-二分类+置信度正确建模这一关系：
+**正确的建模**：
 ```
-confidence = certainty(A vs B)
-平局 ⟺ confidence < threshold
-```
-
-#### 信息论角度
-三分类熵：
-```
-H(Y) = -[p_A log p_A + p_B log p_B + p_tie log p_tie]
+步骤1：判定是否为平局（不确定性高？）
+步骤2（如果非平局）：判定A还是B赢
 ```
 
-难以优化，因为平局不携带方向信息。
+### 三种方案的演进逻辑
 
-分解为两步：
-```
-H(Y) = H(明确 vs 平局) + H(A vs B | 明确)
-       ↑                  ↑
-    confidence          score
-```
-
-各子问题更简单，训练更稳定。
+1. **方案1（双头输出）**：最小改动，单模型双任务
+2. **方案2（两阶段）**：完全解耦，独立训练优化
+3. **方案3（不确定性）**：极简方案，隐式平局建模
 
 ---
 
 ## 参考文献
 
-1. Ng et al. (1999) - Policy Invariance Under Reward Transformations
-2. Lin et al. (2017) - Focal Loss for Dense Object Detection
-3. Burges et al. (2005) - Learning to Rank using Gradient Descent
+1. Lin et al. (2017) - Focal Loss for Dense Object Detection
+2. Burges et al. (2005) - Learning to Rank using Gradient Descent
+3. Yu et al. (2020) - Gradient Surgery for Multi-Task Learning (PCGrad)
+4. Guo et al. (2017) - On Calibration of Modern Neural Networks
 
 ---
 
-## 联系与反馈
+## 项目文件结构
 
-如遇问题或有改进建议，请：
-- 查看训练日志中的异常信号
-- 运行`analyze_binary.py`诊断
-- 调整超参数后重试
-
-**快速验证Checklist**：
-- [x] `--normalize`已开启
-- [x] 学习率 ≤ 5e-4
-- [x] 梯度裁剪 ≤ 0.5
-- [x] Toy测试通过（loss平滑下降）
-- [x] 平局置信度 < 非平局置信度
+```
+mlp_ranker/
+├── models.py                          # 模型定义（所有方案）
+├── losses.py                          # 损失函数（所有方案）
+├── train_mlp_ranker.py               # 方案1：双头输出
+├── train_two_stage_ranker.py         # 方案2：两阶段
+├── train_binary_with_uncertainty.py   # 方案3：二分类+不确定性
+├── diagnose_embeddings.py            # 嵌入质量诊断工具
+├── README.md                         # 本文档
+└── binary_ranker.pt                  # 训练好的模型（示例）
+```
