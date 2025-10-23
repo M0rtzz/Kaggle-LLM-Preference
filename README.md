@@ -56,14 +56,6 @@
 - ✅ 合并 PR #1：investigate-joint-training-impact-on-model-performance
 - 💡 **核心理念**：SAE 负责平局判别（稀疏特征），BinaryRanker 负责胜负判别（密集差分特征）
 
-## 技术方案
-
-本项目使用 **Qwen3-Embedding-0.6B** 模型提取对话文本的语义向量表示：
-
-1. 将用户提示词(prompt)与模型回答(response)拼接
-2. 使用 Qwen3-Embedding 模型生成 embedding 向量
-3. 基于 embedding 特征训练分类模型预测用户偏好
-
 ## 项目结构
 
 ```
