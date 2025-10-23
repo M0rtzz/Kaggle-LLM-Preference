@@ -428,14 +428,84 @@ def save_linear_classifier(path: Path, clf, feature_idx: np.ndarray, metrics: di
     path = path.expanduser().resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
     lr = _unwrap_lr_from_estimator(clf)
-    np.savez(
-        path,
-        coef=lr.coef_,
-        intercept=lr.intercept_,
-        feature_indices=feature_idx,
-        metrics=metrics,
-    )
+    scaler_mean = None
+    scaler_scale = None
+
+    try:
+        from sklearn.pipeline import Pipeline
+    except Exception:  # pragma: no cover
+        Pipeline = None  # type: ignore
+
+    if Pipeline is not None and isinstance(clf, Pipeline):
+        if 'standardscaler' in clf.named_steps:
+            scaler = clf.named_steps['standardscaler']
+            if hasattr(scaler, 'mean_') and hasattr(scaler, 'scale_'):
+                scaler_mean = scaler.mean_.astype(np.float32, copy=False)
+                scaler_scale = scaler.scale_.astype(np.float32, copy=False)
+
+    payload = {
+        'coef': lr.coef_,
+        'intercept': lr.intercept_,
+        'feature_indices': feature_idx,
+        'metrics': metrics,
+    }
+    if scaler_mean is not None and scaler_scale is not None:
+        payload['scaler_mean'] = scaler_mean
+        payload['scaler_scale'] = scaler_scale
+
+    np.savez(path, **payload)
     print(f"[保存] 线性分类器参数已写入 {path}")
+
+
+def load_linear_classifier_artifact(path: Path):
+    """
+    从 .npz 文件恢复标准化参数与逻辑回归模型。
+
+    返回：
+        pipe: StandardScaler + LogisticRegression 组成的 Pipeline。
+        feature_idx: 使用的 SAE 特征索引。
+        metrics: 训练时记录的指标字典。
+    """
+    path = path.expanduser().resolve()
+    if not path.exists():
+        raise FileNotFoundError(f"未找到线性分类器文件：{path}")
+
+    data = np.load(path, allow_pickle=True)
+    required_keys = {'coef', 'intercept', 'feature_indices', 'metrics'}
+    missing = required_keys.difference(set(data.files))
+    if missing:
+        raise KeyError(f"线性分类器文件缺少必要字段：{missing}")
+
+    coef = data['coef']
+    intercept = data['intercept']
+    feature_idx = data['feature_indices']
+    metrics_raw = data['metrics']
+    if metrics_raw.shape == () and metrics_raw.dtype == np.object_:
+        metrics = metrics_raw.item()
+    else:
+        metrics = dict(metrics_raw.tolist())  # pragma: no cover
+
+    scaler_mean = data['scaler_mean'] if 'scaler_mean' in data.files else None
+    scaler_scale = data['scaler_scale'] if 'scaler_scale' in data.files else None
+    if scaler_mean is None or scaler_scale is None:
+        raise KeyError("线性分类器文件缺少 scaler_mean/scaler_scale，请重新运行 sae_linear_classifier.py 生成。")
+
+    scaler = StandardScaler(with_mean=True, with_std=True)
+    scaler.mean_ = scaler_mean
+    scaler.scale_ = scaler_scale
+    scaler.var_ = scaler_scale ** 2
+    scaler.n_features_in_ = scaler_mean.shape[0]
+    scaler.n_samples_seen_ = np.array([1], dtype=np.int64)
+
+    lr = LogisticRegression()
+    lr.classes_ = np.array([0, 1])
+    lr.coef_ = coef
+    lr.intercept_ = intercept
+    lr.n_features_in_ = coef.shape[1]
+    lr.n_iter_ = np.array([1], dtype=np.int32)
+
+    pipe = make_pipeline(scaler, lr)
+    return pipe, feature_idx, metrics
 
 
 def main() -> None:

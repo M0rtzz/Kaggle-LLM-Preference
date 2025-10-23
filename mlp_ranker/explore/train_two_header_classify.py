@@ -5,6 +5,8 @@
 - 模型输出 tie_logit 与 winner_logits
 - 训练同时优化两个头（BCE + CE）
 - 推理：若 sigmoid(tie_logit) ≥ 阈值 → 平局，否则 winner argmax
+
+此脚本包含完整的模型架构、损失函数和训练流程，无需外部模块依赖。
 """
 
 from __future__ import annotations
@@ -19,12 +21,827 @@ from typing import Sequence, Tuple
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 from torch.nn.utils import clip_grad_norm_
 
-# 导入新的模型和损失函数
-from models import TwoHeadRanker, predict_two_head
 
+# ========== 模型架构 ==========
+
+def build_features(v1: torch.Tensor, v2: torch.Tensor) -> torch.Tensor:
+    """
+    基于两条嵌入向量构造差分特征。
+
+    参数:
+        v1: 张量 [B, d]，response A的嵌入
+        v2: 张量 [B, d]，response B的嵌入
+
+    返回:
+        拼接后的特征 [B, 3d]：[差分, 绝对差分, Hadamard积]
+    """
+    delta = v1 - v2
+    abs_delta = delta.abs()
+    hadamard = v1 * v2
+    return torch.cat([delta, abs_delta, hadamard], dim=-1)
+
+
+def build_tie_features_v2(
+    v1: torch.Tensor,
+    v2: torch.Tensor,
+    direction_w: torch.Tensor | None = None,
+    topk_dims: list[int] | None = None,
+    delta_std: torch.Tensor | None = None,
+    eps: float = 1e-8,
+) -> torch.Tensor:
+    """
+    增强型平局判定特征（V2）：通过丰富的统计特征放大微弱的判别信号。
+
+    设计理念：
+    - 平局 = 高度不确定性 = 特征分布模糊
+    - 需要捕捉差分向量Δ的"形状"、"方向"、"尺度"等多维度信息
+
+    参数:
+        v1: [B, d] response A的嵌入
+        v2: [B, d] response B的嵌入
+        direction_w: [d] 可选的判别方向先验（mean(Δ_A) - mean(Δ_B)）
+        topk_dims: 可选的Top-K判别维度索引列表
+        delta_std: [d] 可选的Δ标准差（用于白化特征）
+        eps: 数值稳定性小常数
+
+    返回:
+        [B, n_features] 增强特征向量（约30-50维）
+
+    特征组成：
+    1. 相似度基础特征（3维）：cos, L2, L2²
+    2. 多尺度范数（6维）：L1/L2/L∞ + 比率
+    3. 分布统计特征（8维）：偏度/峰度/熵/稀疏度/分位数
+    4. 方向一致性（3维，需direction_w）：投影/对齐度/夹角
+    5. Top-K维度聚合（6维，需topk_dims）：判别维度的统计量
+    6. 白化增强特征（12维，需delta_std）：白化后的统计量
+    """
+    B, d = v1.shape
+    device = v1.device
+    features = []
+
+    # ========== 1. 相似度基础特征（3维） ==========
+    cos = F.cosine_similarity(v1, v2, dim=-1, eps=eps).unsqueeze(-1)  # [B, 1]
+    l2 = torch.norm(v1 - v2, p=2, dim=-1, keepdim=True)                # [B, 1]
+    l2_sq = l2 * l2                                                    # [B, 1]
+    features.extend([cos, l2, l2_sq])
+
+    # ========== 2. 多尺度范数特征（6维） ==========
+    delta = v1 - v2  # [B, d]
+    l1 = torch.norm(delta, p=1, dim=-1, keepdim=True)                 # [B, 1]
+    l_inf = torch.norm(delta, p=float('inf'), dim=-1, keepdim=True)   # [B, 1]
+
+    # 范数比率（形状信息）
+    l1_l2_ratio = l1 / (l2 + eps)      # [B, 1]
+    linf_l2_ratio = l_inf / (l2 + eps) # [B, 1]
+    linf_l1_ratio = l_inf / (l1 + eps) # [B, 1]
+
+    features.extend([l1, l_inf, l1_l2_ratio, linf_l2_ratio, linf_l1_ratio])
+
+    # ========== 3. 分布统计特征（8维） ==========
+    # 3.1 偏度和峰度（高阶矩）
+    delta_mean = delta.mean(dim=-1, keepdim=True)  # [B, 1]
+    delta_centered = delta - delta_mean             # [B, d]
+    delta_std_local = delta.std(dim=-1, keepdim=True, unbiased=False).clamp_min(eps)  # [B, 1]
+
+    # 偏度 = E[(X-μ)³] / σ³
+    skewness = (delta_centered.pow(3).mean(dim=-1, keepdim=True)) / (delta_std_local.pow(3) + eps)  # [B, 1]
+
+    # 峰度 = E[(X-μ)⁴] / σ⁴
+    kurtosis = (delta_centered.pow(4).mean(dim=-1, keepdim=True)) / (delta_std_local.pow(4) + eps)  # [B, 1]
+
+    # 3.2 稀疏度（小值比例）
+    sparsity_01 = (delta.abs() < 0.1).float().mean(dim=-1, keepdim=True)  # [B, 1]
+    sparsity_025 = (delta.abs() < 0.25).float().mean(dim=-1, keepdim=True)  # [B, 1]
+
+    # 3.3 分位数特征（25%, 50%, 75%）
+    delta_sorted = delta.abs().sort(dim=-1)[0]  # [B, d] 升序
+    q25_idx = max(1, int(d * 0.25))
+    q50_idx = max(1, int(d * 0.50))
+    q75_idx = max(1, int(d * 0.75))
+
+    q25 = delta_sorted[:, q25_idx].unsqueeze(-1)  # [B, 1]
+    q50 = delta_sorted[:, q50_idx].unsqueeze(-1)  # [B, 1]
+    q75 = delta_sorted[:, q75_idx].unsqueeze(-1)  # [B, 1]
+    iqr = q75 - q25  # 四分位距 [B, 1]
+
+    features.extend([skewness, kurtosis, sparsity_01, sparsity_025, q25, q50, q75, iqr])
+
+    # ========== 4. 方向一致性特征（3维，可选） ==========
+    if direction_w is not None:
+        w = direction_w.view(1, -1).to(device)  # [1, d]
+        w_norm = torch.norm(w, p=2).clamp_min(eps)
+        w_unit = w / w_norm  # [1, d]
+
+        # 4.1 在判别方向上的投影（有向距离）
+        proj_w = (delta * w_unit).sum(dim=-1, keepdim=True)  # [B, 1]
+
+        # 4.2 方向对齐度（无向相似度）
+        alignment = proj_w.abs() / (l2 + eps)  # [B, 1]
+
+        # 4.3 夹角余弦
+        cos_w = proj_w / (l2 + eps)  # [B, 1]
+
+        features.extend([proj_w, alignment, cos_w])
+
+    # ========== 5. Top-K维度聚合特征（6维，可选） ==========
+    if topk_dims is not None and len(topk_dims) > 0:
+        dims_t = torch.tensor(topk_dims, dtype=torch.long, device=device)
+        delta_topk = delta.index_select(dim=-1, index=dims_t)  # [B, k]
+
+        # 5.1 Top-K维度的统计量
+        topk_mean = delta_topk.mean(dim=-1, keepdim=True)  # [B, 1]
+        topk_std = delta_topk.std(dim=-1, keepdim=True, unbiased=False).clamp_min(eps)  # [B, 1]
+        topk_max = delta_topk.abs().amax(dim=-1, keepdim=True)  # [B, 1]
+        topk_min = delta_topk.abs().amin(dim=-1, keepdim=True)  # [B, 1]
+
+        # 5.2 Top-K占总能量的比例
+        topk_energy = (delta_topk ** 2).sum(dim=-1, keepdim=True)  # [B, 1]
+        total_energy = (delta ** 2).sum(dim=-1, keepdim=True).clamp_min(eps)  # [B, 1]
+        topk_energy_ratio = topk_energy / total_energy  # [B, 1]
+
+        # 5.3 Top-K的L2范数
+        topk_l2 = torch.norm(delta_topk, p=2, dim=-1, keepdim=True)  # [B, 1]
+
+        features.extend([topk_mean, topk_std, topk_max, topk_min, topk_energy_ratio, topk_l2])
+
+    # ========== 6. 白化增强特征（12维，可选） ==========
+    if delta_std is not None:
+        std = delta_std.view(1, -1).to(device)  # [1, d]
+        delta_whitened = delta / std.clamp_min(eps)  # [B, d]
+
+        # 6.1 白化后的多尺度范数
+        w_l1 = torch.norm(delta_whitened, p=1, dim=-1, keepdim=True)  # [B, 1]
+        w_l2 = torch.norm(delta_whitened, p=2, dim=-1, keepdim=True)  # [B, 1]
+        w_linf = torch.norm(delta_whitened, p=float('inf'), dim=-1, keepdim=True)  # [B, 1]
+
+        # 6.2 白化后的分布统计
+        w_mean = delta_whitened.mean(dim=-1, keepdim=True)  # [B, 1]
+        w_std = delta_whitened.std(dim=-1, keepdim=True, unbiased=False).clamp_min(eps)  # [B, 1]
+
+        # 6.3 白化后的稀疏度（不同阈值）
+        w_frac_01 = (delta_whitened.abs() < 0.1).float().mean(dim=-1, keepdim=True)  # [B, 1]
+        w_frac_025 = (delta_whitened.abs() < 0.25).float().mean(dim=-1, keepdim=True)  # [B, 1]
+        w_frac_05 = (delta_whitened.abs() < 0.5).float().mean(dim=-1, keepdim=True)  # [B, 1]
+
+        # 6.4 白化后的分位数
+        w_sorted = delta_whitened.abs().sort(dim=-1)[0]  # [B, d]
+        w_q50 = w_sorted[:, q50_idx].unsqueeze(-1)  # [B, 1]
+        w_q75 = w_sorted[:, q75_idx].unsqueeze(-1)  # [B, 1]
+
+        # 6.5 白化后的能量集中度
+        w_energy_ratio = (delta_whitened ** 2).amax(dim=-1, keepdim=True) / (w_l2 ** 2 + eps)  # [B, 1]
+
+        features.extend([w_l1, w_l2, w_linf, w_mean, w_std, w_frac_01, w_frac_025, w_frac_05, w_q50, w_q75, w_energy_ratio])
+
+    # 拼接所有特征
+    result = torch.cat(features, dim=-1)  # [B, n_features]
+    return result
+
+
+class TwoHeadRanker(nn.Module):
+    """
+    双头排序器（增强版V2）：
+    - tie头：二分类logit，判定是否平局（使用增强特征+更大容量）
+    - winner头：二分类logits，判定A/B胜负
+
+    结构改进：
+    1) Tie头使用build_tie_features_v2获取丰富的统计特征（30-50维）
+    2) Tie头网络容量增大（mlp_hidden//2 → mlp_hidden，3层深度）
+    3) Winner头保持原有结构（基于差分特征）
+    4) 支持方向先验和Top-K维度信息注入
+    """
+
+    def __init__(
+        self,
+        d: int,
+        low_rank: int = 128,
+        mlp_hidden: int = 256,
+        normalize_inputs: bool = True,
+        dropout: float = 0.1,
+        # V2增强特征开关
+        use_enhanced_tie_features: bool = True,
+        # V2特征依赖的先验信息（可选）
+        direction_w: torch.Tensor | None = None,
+        topk_dims: list[int] | None = None,
+        tie_delta_std: torch.Tensor | None = None,
+        # 向后兼容的旧特征开关（use_enhanced=False时生效）
+        use_tie_sim_features: bool = True,
+        use_tie_whitened_diff: bool = False,
+        tie_small_threshold: float = 0.25,
+    ) -> None:
+        super().__init__()
+        self.normalize_inputs = normalize_inputs
+        self.use_enhanced_tie_features = use_enhanced_tie_features
+
+        # 保存先验信息为buffer（避免参数化）
+        if direction_w is not None:
+            self.register_buffer("direction_w", direction_w.view(-1))
+        else:
+            self.direction_w = None  # type: ignore[assignment]
+
+        if topk_dims is not None:
+            self.topk_dims = list(topk_dims)
+        else:
+            self.topk_dims = None
+
+        if tie_delta_std is not None:
+            self.register_buffer("tie_delta_std", tie_delta_std.view(-1))
+        else:
+            self.tie_delta_std = None  # type: ignore[assignment]
+
+        # 旧版兼容参数
+        self.use_tie_sim_features = use_tie_sim_features
+        self.use_tie_whitened_diff = bool(use_tie_whitened_diff and (tie_delta_std is not None))
+        self.tie_small_threshold = float(tie_small_threshold)
+
+        # Bilinear交互（保留，作为额外线索）
+        self.u_proj = nn.Linear(d, low_rank, bias=False)
+        self.v_proj = nn.Linear(d, low_rank, bias=False)
+        self.bilinear_scale = 1.0 / math.sqrt(max(low_rank, 1))
+
+        # Winner头特征（不变）
+        feature_dim = 3 * d
+        self.feature_norm = nn.LayerNorm(feature_dim)
+
+        # Tie头特征维度计算
+        if self.use_enhanced_tie_features:
+            # V2增强特征维度估算（根据build_tie_features_v2）
+            # 基础：3(cos/L2/L2²) + 5(L1/L∞/比率) + 8(分布统计) = 16维
+            tie_feature_dim = 3 + 5 + 8  # 基础16维
+            if self.direction_w is not None:
+                tie_feature_dim += 3  # 方向特征
+            if self.topk_dims is not None and len(self.topk_dims) > 0:
+                tie_feature_dim += 6  # Top-K特征
+            if self.tie_delta_std is not None:
+                tie_feature_dim += 11  # 白化特征（实际11维，不是12）
+        else:
+            # 旧版特征维度
+            tie_extra = (3 if self.use_tie_sim_features else 0) + (4 if self.use_tie_whitened_diff else 0)
+            tie_feature_dim = feature_dim + tie_extra
+
+        self.tie_feature_norm = nn.LayerNorm(tie_feature_dim)
+
+        # Tie头MLP（V2增强：更大容量+更深层次）
+        if self.use_enhanced_tie_features:
+            self.tie_mlp = nn.Sequential(
+                nn.Linear(tie_feature_dim, mlp_hidden),      # 从mlp_hidden//2增大到mlp_hidden
+                nn.GELU(),
+                nn.LayerNorm(mlp_hidden),                    # 添加LayerNorm稳定训练
+                nn.Dropout(dropout),
+                nn.Linear(mlp_hidden, mlp_hidden // 2),      # 额外一层
+                nn.GELU(),
+                nn.Dropout(dropout),
+                nn.Linear(mlp_hidden // 2, 1),               # 输出logit
+            )
+        else:
+            # 旧版tie头（兼容）
+            self.tie_mlp = nn.Sequential(
+                nn.Linear(tie_feature_dim, mlp_hidden // 2),
+                nn.GELU(),
+                nn.Dropout(dropout),
+                nn.Linear(mlp_hidden // 2, 1),
+            )
+
+        # Winner头MLP（不变）
+        self.win_mlp = nn.Sequential(
+            nn.Linear(feature_dim, mlp_hidden),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(mlp_hidden, 2),  # logits: [A, B]
+        )
+
+        self._init_weights()
+
+    def _init_weights(self) -> None:
+        """参数初始化（保守）。"""
+        nn.init.xavier_normal_(self.u_proj.weight, gain=0.01)
+        nn.init.xavier_normal_(self.v_proj.weight, gain=0.01)
+        for module in [self.tie_mlp, self.win_mlp]:
+            for m in module.modules():
+                if isinstance(m, nn.Linear):
+                    nn.init.xavier_uniform_(m.weight)
+                    if m.bias is not None:
+                        nn.init.zeros_(m.bias)
+
+    def forward(self, v1: torch.Tensor, v2: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        前向传播。
+
+        参数:
+            v1: [B, d]，response A嵌入
+            v2: [B, d]，response B嵌入
+        返回:
+            tie_logit: [B, 1]，平局logit（sigmoid后为平局概率）
+            winner_logits: [B, 2]，A/B胜负logits
+        """
+        if self.normalize_inputs:
+            v1 = F.normalize(v1, p=2, dim=-1)
+            v2 = F.normalize(v2, p=2, dim=-1)
+
+        # Bilinear交互（保留但未直接使用）
+        h1 = self.u_proj(v1)
+        h2 = self.v_proj(v2)
+        _score_bilinear = (h1 * h2).sum(dim=-1, keepdim=True) * self.bilinear_scale
+
+        # Winner头特征（不变）
+        features = build_features(v1, v2)
+        features = self.feature_norm(features)
+
+        # Tie头特征构建
+        if self.use_enhanced_tie_features:
+            # V2增强特征
+            tie_features = build_tie_features_v2(
+                v1, v2,
+                direction_w=self.direction_w,
+                topk_dims=self.topk_dims,
+                delta_std=self.tie_delta_std,
+            )
+            tie_features = self.tie_feature_norm(tie_features)
+        else:
+            # 旧版特征（向后兼容）
+            if self.use_tie_sim_features or self.use_tie_whitened_diff:
+                extras = []
+                if self.use_tie_sim_features:
+                    cos = F.cosine_similarity(v1, v2, dim=-1, eps=1e-8).unsqueeze(-1)
+                    delta = v1 - v2
+                    l2 = torch.norm(delta, p=2, dim=-1, keepdim=True)
+                    l2sq = l2 * l2
+                    extras.extend([cos, l2, l2sq])
+                if self.use_tie_whitened_diff and self.tie_delta_std is not None:
+                    delta = v1 - v2
+                    scaled = delta / self.tie_delta_std
+                    l2w = torch.norm(scaled, p=2, dim=-1, keepdim=True)
+                    l1w = scaled.abs().mean(dim=-1, keepdim=True)
+                    linfw = scaled.abs().amax(dim=-1, keepdim=True)
+                    frac_small = (scaled.abs() < self.tie_small_threshold).float().mean(dim=-1, keepdim=True)
+                    extras.extend([l2w, l1w, linfw, frac_small])
+                tie_features = torch.cat([features] + extras, dim=-1)
+                tie_features = self.tie_feature_norm(tie_features)
+            else:
+                tie_features = features
+
+        # 前向传播
+        tie_logit = self.tie_mlp(tie_features)          # [B, 1]
+        winner_logits = self.win_mlp(features)          # [B, 2]
+        return tie_logit, winner_logits
+
+
+def predict_two_head(
+    tie_logit: torch.Tensor,
+    winner_logits: torch.Tensor,
+    tie_threshold: float = 0.6,
+) -> torch.Tensor:
+    """
+    双头推理：
+    - 若 sigmoid(tie_logit) ≥ tie_threshold → 预测平局(2)
+    - 否则 winner = argmax(winner_logits) → 0(A) / 1(B)
+    返回: [B] 的三分类标签
+    """
+    tie_prob = torch.sigmoid(tie_logit.squeeze())
+    is_tie = tie_prob >= tie_threshold
+    winner = torch.argmax(winner_logits, dim=-1)
+    pred = torch.where(is_tie, torch.full_like(winner, 2), winner)
+    return pred
+
+
+class BinaryRankerWithUncertainty(nn.Module):
+    """
+    兼容旧版：分数+置信度的排序器。
+
+    注意：新训练脚本已切换到 TwoHeadRanker；该类保留用于分析脚本等兼容场景。
+    """
+
+    def __init__(
+        self,
+        d: int,
+        low_rank: int = 128,
+        mlp_hidden: int = 256,
+        confidence_hidden: int = 128,
+        normalize_inputs: bool = True,
+        dropout: float = 0.1,
+    ) -> None:
+        super().__init__()
+        self.normalize_inputs = normalize_inputs
+
+        self.u_proj = nn.Linear(d, low_rank, bias=False)
+        self.v_proj = nn.Linear(d, low_rank, bias=False)
+        self.bilinear_scale = 1.0 / math.sqrt(max(low_rank, 1))
+
+        feature_dim = 3 * d
+        self.feature_norm = nn.LayerNorm(feature_dim)
+
+        self.score_mlp = nn.Sequential(
+            nn.Linear(feature_dim, mlp_hidden),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(mlp_hidden, mlp_hidden // 2),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(mlp_hidden // 2, 1),
+        )
+
+        self.confidence_mlp = nn.Sequential(
+            nn.Linear(feature_dim, confidence_hidden),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(confidence_hidden, 1),
+            nn.Sigmoid(),
+        )
+
+        self.alpha = nn.Parameter(torch.tensor(1.0))
+        self.beta = nn.Parameter(torch.tensor(1.0))
+        self.bias = nn.Parameter(torch.tensor(0.0))
+
+        self._init_weights()
+
+    def _init_weights(self) -> None:
+        nn.init.xavier_normal_(self.u_proj.weight, gain=0.01)
+        nn.init.xavier_normal_(self.v_proj.weight, gain=0.01)
+        for module in [self.score_mlp, self.confidence_mlp]:
+            for m in module.modules():
+                if isinstance(m, nn.Linear):
+                    nn.init.xavier_uniform_(m.weight)
+                    if m.bias is not None:
+                        nn.init.zeros_(m.bias)
+
+    def forward(self, v1: torch.Tensor, v2: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self.normalize_inputs:
+            v1 = F.normalize(v1, p=2, dim=-1)
+            v2 = F.normalize(v2, p=2, dim=-1)
+
+        h1 = self.u_proj(v1)
+        h2 = self.v_proj(v2)
+        score_bilinear = (h1 * h2).sum(dim=-1, keepdim=True) * self.bilinear_scale
+
+        features = build_features(v1, v2)
+        features = self.feature_norm(features)
+        score_feat = self.score_mlp(features)
+        score = self.alpha * score_bilinear + self.beta * score_feat + self.bias
+        confidence = self.confidence_mlp(features)
+        return score, confidence, score_bilinear
+
+
+def predict_with_threshold(
+    score: torch.Tensor,
+    confidence: torch.Tensor,
+    threshold: float = 0.6
+) -> torch.Tensor:
+    """旧版推理：置信度阈值控制平局。"""
+    score = score.squeeze()
+    confidence = confidence.squeeze()
+    is_tie = (confidence < threshold)
+    winner = (score <= 0).long()
+    pred = torch.where(is_tie, torch.full_like(winner, 2), winner)
+    return pred
+
+
+# ========== 损失函数 ==========
+
+class BinaryRankingLoss(nn.Module):
+    """
+    二分类排序损失 + 不确定性正则化。
+
+    损失组成：
+    ℒ = ℒ_ranking + λ₁·ℒ_tie_confidence + λ₂·ℒ_tie_score
+
+    其中：
+    - ℒ_ranking: 非平局样本的加权二分类损失
+    - ℒ_tie_confidence: 平局样本的置信度正则（鼓励低confidence）
+    - ℒ_tie_score: 平局样本的分数正则（鼓励|score|接近0）
+    """
+
+    def __init__(
+        self,
+        tie_confidence_weight: float = 1.0,
+        tie_score_weight: float = 0.5,
+        confidence_weighting: bool = True,
+        min_confidence_weight: float = 0.1,
+    ) -> None:
+        """
+        参数:
+            tie_confidence_weight: 平局置信度正则权重（λ₁）
+            tie_score_weight: 平局分数正则权重（λ₂）
+            confidence_weighting: 是否用置信度加权非平局损失
+            min_confidence_weight: 置信度权重下限（避免完全忽略低置信样本）
+        """
+        super().__init__()
+        self.tie_confidence_weight = tie_confidence_weight
+        self.tie_score_weight = tie_score_weight
+        self.confidence_weighting = confidence_weighting
+        self.min_confidence_weight = min_confidence_weight
+
+    def forward(
+        self,
+        score: torch.Tensor,
+        confidence: torch.Tensor,
+        label: torch.Tensor
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        """
+        计算损失。
+
+        参数:
+            score: [B, 1] or [B]，偏好分数
+            confidence: [B, 1] or [B]，置信度 ∈ [0,1]
+            label: [B]，真实标签（0=A赢，1=B赢，2=平局）
+
+        返回:
+            loss: 标量总损失
+            metrics: 损失组件字典（用于日志）
+        """
+        score = score.squeeze()
+        confidence = confidence.squeeze()
+
+        device = score.device
+        metrics = {}
+
+        # ========== 1. 非平局样本：Pairwise Ranking Loss ==========
+        non_tie_mask = (label != 2)
+        ranking_loss = torch.tensor(0.0, device=device)
+
+        if non_tie_mask.any():
+            # 将0/1标签转为±1符号
+            # label=0 (A赢) → y=+1 (score应该>0)
+            # label=1 (B赢) → y=-1 (score应该<0)
+            y_sign = torch.where(label[non_tie_mask] == 0,
+                                torch.ones(1, device=device),
+                                -torch.ones(1, device=device))
+
+            s = score[non_tie_mask].squeeze()
+
+            # Pairwise Ranking Loss (Hinge Loss with margin)
+            # 目标：y*s > margin
+            margin = 1.0
+            ranking_loss = torch.relu(margin - y_sign * s).mean()
+
+            metrics['ranking_loss'] = ranking_loss.item()
+            metrics['non_tie_confidence_mean'] = confidence[non_tie_mask].mean().item() if non_tie_mask.any() else 0.0
+        else:
+            metrics['ranking_loss'] = 0.0
+            metrics['non_tie_confidence_mean'] = 0.0
+
+        # ========== 2. 置信度Hinge Loss（硬边界约束） ==========
+        conf_hinge_loss = torch.tensor(0.0, device=device)
+
+        # 非平局样本：confidence应该 > 0.75（上边界）
+        if non_tie_mask.any():
+            conf_pos = confidence[non_tie_mask].squeeze()
+            upper_threshold = 0.75
+            # Hinge: 如果conf < 0.75，惩罚 (0.75 - conf)
+            loss_pos = torch.relu(upper_threshold - conf_pos).mean()
+
+            conf_hinge_loss = conf_hinge_loss + 5.0 * loss_pos  # 强权重
+
+            metrics['non_tie_confidence_mean'] = conf_pos.mean().item()
+        else:
+            metrics['non_tie_confidence_mean'] = 0.0
+
+        # 平局样本：confidence应该 < 0.35（下边界）
+        if (label == 2).any():
+            conf_neg = confidence[label == 2].squeeze()
+            lower_threshold = 0.35
+            # Hinge: 如果conf > 0.35，惩罚 (conf - 0.35)
+            loss_neg = torch.relu(conf_neg - lower_threshold).mean()
+
+            conf_hinge_loss = conf_hinge_loss + 5.0 * loss_neg  # 强权重
+
+            metrics['tie_confidence_loss'] = loss_neg.item()
+            metrics['tie_confidence_mean'] = conf_neg.mean().item()
+        else:
+            metrics['tie_confidence_loss'] = 0.0
+            metrics['tie_confidence_mean'] = 0.0
+
+        # 额外：Margin违反惩罚（确保conf_neg < conf_pos - 0.4）
+        if non_tie_mask.any() and (label == 2).any():
+            margin = 0.4
+            conf_pos_mean = confidence[non_tie_mask].mean()
+            conf_neg_mean = confidence[label == 2].mean()
+            margin_violation = torch.relu(conf_neg_mean - conf_pos_mean + margin)
+            conf_hinge_loss = conf_hinge_loss + 10.0 * margin_violation  # 极强权重
+
+            metrics['margin_violation'] = margin_violation.item()
+        else:
+            metrics['margin_violation'] = 0.0
+
+        # ========== 3. 平局样本：分数正则化 ==========
+        tie_score_loss = torch.tensor(0.0, device=device)
+
+        if (label == 2).any():
+            s_tie = score[label == 2]
+
+            # 鼓励分数接近0：平局意味着A和B难分伯仲
+            tie_score_loss = s_tie.pow(2).mean()
+
+            metrics['tie_score_loss'] = tie_score_loss.item()
+            metrics['tie_score_abs_mean'] = s_tie.abs().mean().item()
+        else:
+            metrics['tie_score_loss'] = 0.0
+            metrics['tie_score_abs_mean'] = 0.0
+
+        # ========== 4. 总损失 ==========
+        total_loss = (
+            ranking_loss
+            + self.tie_confidence_weight * conf_hinge_loss  # 使用Hinge Loss
+            + self.tie_score_weight * tie_score_loss
+        )
+
+        metrics['total_loss'] = total_loss.item()
+
+        return total_loss, metrics
+
+
+class TwoHeadLoss(nn.Module):
+    """
+    双头损失：
+    - tie头：二分类（tie vs non-tie）BCEWithLogitsLoss
+    - winner头：仅在非平局样本上进行A/B二分类CrossEntropyLoss
+
+    总损失：L = λ_tie * L_tie + λ_win * L_win
+
+    可选：winner类不均衡时的类别权重（weights长度2，顺序为[A,B]）。
+    """
+
+    def __init__(
+        self,
+        tie_weight: float = 1.0,
+        win_weight: float = 1.0,
+        class_weights: torch.Tensor | None = None,
+        tie_pos_weight: torch.Tensor | None = None,
+    ) -> None:
+        super().__init__()
+        self.tie_weight = float(tie_weight)
+        self.win_weight = float(win_weight)
+        # 简化处理：直接保存为属性（已在调用处放置到正确device）。
+        self.class_weights = class_weights
+        # 平局头BCE正类权重（平局=1）
+        self.tie_pos_weight = tie_pos_weight
+
+    def forward(
+        self,
+        tie_logit: torch.Tensor,
+        winner_logits: torch.Tensor,
+        label: torch.Tensor,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        """计算双头损失。
+
+        参数:
+            tie_logit: [B,1] 平局logit
+            winner_logits: [B,2] A/B胜负logits
+            label: [B] 0=A赢, 1=B赢, 2=平局
+        返回:
+            (loss, metrics)
+        """
+        device = winner_logits.device
+        metrics: dict[str, float] = {}
+
+        # 1) tie头（tie=1, non-tie=0）
+        tie_target = (label == 2).float().unsqueeze(-1)  # [B,1]
+        if self.tie_pos_weight is not None:
+            bce = nn.BCEWithLogitsLoss(pos_weight=self.tie_pos_weight)
+            tie_loss = bce(tie_logit, tie_target)
+        else:
+            tie_loss = F.binary_cross_entropy_with_logits(tie_logit, tie_target)
+        metrics['tie_loss'] = tie_loss.item()
+
+        # 2) winner头（仅非平局样本）
+        non_tie = (label != 2)
+        if non_tie.any():
+            y_win = label[non_tie].long()  # 0 or 1
+            logits_win = winner_logits[non_tie]
+            win_loss = F.cross_entropy(logits_win, y_win, weight=self.class_weights)
+            metrics['win_loss'] = win_loss.item()
+        else:
+            win_loss = torch.tensor(0.0, device=device)
+            metrics['win_loss'] = 0.0
+
+        total = self.tie_weight * tie_loss + self.win_weight * win_loss
+        metrics['total_loss'] = total.item()
+        return total, metrics
+
+
+class FocalBinaryRankingLoss(BinaryRankingLoss):
+    """
+    Focal Loss变种：对困难样本（预测错误）施加更大惩罚。
+
+    适用场景：
+    - 数据存在噪声标注
+    - 简单样本过多导致模型过拟合
+    """
+
+    def __init__(
+        self,
+        gamma: float = 2.0,
+        tie_confidence_weight: float = 1.0,
+        tie_score_weight: float = 0.5,
+        confidence_weighting: bool = True,
+        min_confidence_weight: float = 0.1,
+    ) -> None:
+        """
+        参数:
+            gamma: Focal调制系数（越大越关注困难样本）
+            其他参数同父类
+        """
+        super().__init__(
+            tie_confidence_weight=tie_confidence_weight,
+            tie_score_weight=tie_score_weight,
+            confidence_weighting=confidence_weighting,
+            min_confidence_weight=min_confidence_weight,
+        )
+        self.gamma = gamma
+
+    def forward(
+        self,
+        score: torch.Tensor,
+        confidence: torch.Tensor,
+        label: torch.Tensor
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        """
+        前向传播（Focal Loss版本）。
+        """
+        score = score.squeeze()
+        confidence = confidence.squeeze()
+
+        device = score.device
+        metrics = {}
+
+        # ========== 1. 非平局样本：Focal二分类损失 + 置信度鼓励 ==========
+        non_tie_mask = (label != 2)
+        ranking_loss = torch.tensor(0.0, device=device)
+
+        if non_tie_mask.any():
+            y_binary = (label[non_tie_mask] == 0).float()
+            s = score[non_tie_mask]
+            c = confidence[non_tie_mask]
+
+            # 计算BCE
+            bce = F.binary_cross_entropy_with_logits(s, y_binary, reduction='none')
+
+            # Focal调制：(1 - p_t)^gamma
+            # p_t是模型对正确类别的预测概率
+            prob = torch.sigmoid(s)
+            p_t = torch.where(y_binary == 1, prob, 1 - prob)
+            focal_weight = (1 - p_t).pow(self.gamma)
+
+            # 结合置信度权重
+            if self.confidence_weighting:
+                conf_weight = self.min_confidence_weight + (1.0 - self.min_confidence_weight) * c
+                total_weight = focal_weight * conf_weight
+            else:
+                total_weight = focal_weight
+
+            ranking_loss = (total_weight * bce).mean()
+
+            # 🔥 关键修复：强烈鼓励非平局样本的高置信度
+            confidence_target = torch.ones_like(c)
+            confidence_bce = F.binary_cross_entropy(c.clamp(min=1e-7, max=1-1e-7), confidence_target)
+            ranking_loss = ranking_loss + 1.0 * confidence_bce
+
+            metrics['ranking_loss'] = ranking_loss.item()
+            metrics['non_tie_confidence_mean'] = c.mean().item()
+            metrics['focal_weight_mean'] = focal_weight.mean().item()
+        else:
+            metrics['ranking_loss'] = 0.0
+            metrics['non_tie_confidence_mean'] = 0.0
+            metrics['focal_weight_mean'] = 0.0
+
+        # ========== 2-3. 平局损失（同父类） ==========
+        tie_mask = (label == 2)
+        tie_conf_loss = torch.tensor(0.0, device=device)
+        tie_score_loss = torch.tensor(0.0, device=device)
+
+        if tie_mask.any():
+            c_tie = confidence[tie_mask]
+            s_tie = score[tie_mask]
+
+            tie_conf_loss = c_tie.mean()
+            tie_score_loss = s_tie.pow(2).mean()
+
+            metrics['tie_confidence_loss'] = tie_conf_loss.item()
+            metrics['tie_confidence_mean'] = c_tie.mean().item()
+            metrics['tie_score_loss'] = tie_score_loss.item()
+            metrics['tie_score_abs_mean'] = s_tie.abs().mean().item()
+        else:
+            metrics['tie_confidence_loss'] = 0.0
+            metrics['tie_confidence_mean'] = 0.0
+            metrics['tie_score_loss'] = 0.0
+            metrics['tie_score_abs_mean'] = 0.0
+
+        # ========== 4. 总损失 ==========
+        total_loss = (
+            ranking_loss
+            + self.tie_confidence_weight * tie_conf_loss
+            + self.tie_score_weight * tie_score_loss
+        )
+
+        metrics['total_loss'] = total_loss.item()
+
+        return total_loss, metrics
+
+
+# ========== 训练辅助函数 ==========
 
 def compute_direction_prior(
     rows: Sequence[Tuple[torch.Tensor, torch.Tensor, int]],
@@ -58,7 +875,6 @@ def compute_direction_prior(
     if n.item() == 0:
         return None
     return w / n
-from losses import TwoHeadLoss
 
 
 def compute_delta_std(
@@ -137,7 +953,7 @@ def compute_topk_dimensions(
             groups.append(torch.cat(deltas_by_label[lbl], dim=0))  # [n_i, d]
 
     if len(groups) < 2:
-        # 判别信息不足，回退为“全维”
+        # 判别信息不足，回退为"全维"
         d = rows[0][0].numel()
         return list(range(min(k, d)))
 
@@ -291,7 +1107,7 @@ def read_embedding_csv(path: Path, limit: int | None = None) -> list[Tuple[torch
     - v_a = e_a - (e_a·p_hat) p_hat
     - v_b = e_b - (e_b·p_hat) p_hat
 
-    直觉：去除回答在“prompt方向”的分量，弱化公共语境的主导效应，
+    直觉：去除回答在"prompt方向"的分量，弱化公共语境的主导效应，
     保留与prompt正交的差异成分，提升A/B区分度；其余训练流程保持不变。
     """
     rows: list[Tuple[torch.Tensor, torch.Tensor, int]] = []
@@ -846,7 +1662,7 @@ def run_training(args: argparse.Namespace) -> None:
 
         # 计算AUC
         # - 非平局AUC：winner头 logit差的线性可分性
-        # - 平局判定AUC：tie头 logit 对“是否平局”的判别
+        # - 平局判定AUC：tie头 logit 对"是否平局"的判别
         model.eval()
         all_scores = []  # winner差
         all_labels = []
