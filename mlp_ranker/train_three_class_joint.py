@@ -201,6 +201,14 @@ class JointThreeClassModel(nn.Module):
         self.binary_ranker = BinaryRanker(input_dim=input_dim)
         self.tie_head = nn.Linear(tie_feature_dim, 1)
 
+        # 让胜负两个通道拥有独立可学习的尺度与偏置，初始保持对称
+        self.win_scale = nn.Parameter(torch.tensor([1.0, -1.0], dtype=torch.float32))
+        self.win_bias = nn.Parameter(torch.zeros(2, dtype=torch.float32))
+
+        # 平局通道的温度与偏置，避免与胜负 logit 尺度不一致
+        self.tie_scale = nn.Parameter(torch.tensor(1.0, dtype=torch.float32))
+        self.tie_bias = nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
+
     def forward(
         self,
         emb_a: torch.Tensor,
@@ -216,8 +224,12 @@ class JointThreeClassModel(nn.Module):
             logits: [B, 3]，分别对应 A胜、B胜、平局 的对数几率。
         """
         binary_logit = self.binary_ranker(emb_a, emb_b).squeeze(1)
-        tie_logit = self.tie_head(tie_features).squeeze(1)
-        logits = torch.stack([binary_logit, -binary_logit, tie_logit], dim=1)
+        win_logits = binary_logit.unsqueeze(1) * self.win_scale + self.win_bias
+
+        tie_raw = self.tie_head(tie_features).squeeze(1)
+        tie_logit = tie_raw * self.tie_scale + self.tie_bias
+
+        logits = torch.cat([win_logits, tie_logit.unsqueeze(1)], dim=1)
         return logits
 
 
@@ -476,10 +488,14 @@ def save_tie_head_npz(
     path.parent.mkdir(parents=True, exist_ok=True)
     weight = model.tie_head.weight.detach().cpu().numpy()
     bias = model.tie_head.bias.detach().cpu().numpy()
+    tie_scale = model.tie_scale.detach().cpu().numpy()
+    tie_bias = model.tie_bias.detach().cpu().numpy()
     np.savez(
         path,
         weight=weight,
         bias=bias,
+        tie_scale=tie_scale,
+        tie_bias=tie_bias,
         feature_indices=feature_indices,
         feature_mean=feature_mean,
         feature_std=feature_std,
