@@ -634,7 +634,7 @@ def main():
     model_output_path = (
         Path(args.model_output).expanduser()
         if args.model_output
-        else (file_dir / 'artifacts/sae_tie_split.pt')
+        else (file_dir.parent / 'artifacts/sae_tie_split.pt')
     )
     if args.test and args.model_output is None:
         model_output_path = model_output_path.with_name('sae_tie_split_test.pt')

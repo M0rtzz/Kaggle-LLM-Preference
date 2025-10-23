@@ -3,35 +3,25 @@
 from __future__ import annotations
 
 import argparse
-import json
-from dataclasses import dataclass
+import sys
 from pathlib import Path
 from typing import Dict, Tuple
 
 import numpy as np
 import torch
-import torch.nn.functional as F
-from sklearn.metrics import accuracy_score, roc_auc_score
+from sklearn.metrics import roc_auc_score
 from sklearn.model_selection import train_test_split
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
+
+# 添加项目根目录到 sys.path，支持从任意目录运行
+project_root = Path(__file__).parent.parent.parent
+sys.path.insert(0, str(project_root))
 
 from mlp_ranker.explore.train_binary_with_uncertainty import (
     BinaryRanker,
     load_embeddings_csv,
 )
-
-
-@dataclass
-class EpochResult:
-    """记录单个轮次的训练与验证结果。"""
-
-    epoch: int
-    train_loss: float
-    train_acc: float
-    val_loss: float
-    val_acc: float
-    val_auc: float
 
 
 def parse_args() -> argparse.Namespace:
@@ -48,7 +38,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--epochs",
         type=int,
-        default=10,
+        default=20,
         help="训练轮次",
     )
     parser.add_argument(
@@ -90,8 +80,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--artifacts-dir",
         type=str,
-        default="artifacts",
-        help="保存模型与指标的目录",
+        default="mlp_ranker/artifacts",
+        help="保存模型的目录",
     )
     return parser.parse_args()
 
@@ -260,32 +250,15 @@ def evaluate(
 
 def save_artifacts(
     model: BinaryRanker,
-    history: Tuple[EpochResult, ...],
     artifacts_dir: Path,
 ) -> None:
-    """保存模型参数与训练日志。"""
+    """保存模型参数。"""
     artifacts_dir.mkdir(parents=True, exist_ok=True)
 
     model_path = artifacts_dir / "binary_no_tie_model.pt"
     torch.save(model.state_dict(), model_path)
 
-    metrics_path = artifacts_dir / "binary_no_tie_metrics.json"
-    history_dict = [
-        {
-            "epoch": item.epoch,
-            "train_loss": item.train_loss,
-            "train_accuracy": item.train_acc,
-            "val_loss": item.val_loss,
-            "val_accuracy": item.val_acc,
-            "val_roc_auc": item.val_auc,
-        }
-        for item in history
-    ]
-    with metrics_path.open("w", encoding="utf-8") as f:
-        json.dump(history_dict, f, ensure_ascii=False, indent=2)
-
     print(f"[保存] 模型已保存至 {model_path}")
-    print(f"[保存] 指标日志已保存至 {metrics_path}")
 
 
 def main() -> None:
@@ -323,7 +296,6 @@ def main() -> None:
 
     best_acc = -1.0
     best_state = None
-    history = []
 
     for epoch in range(1, args.epochs + 1):
         print(f"\n[训练] Epoch {epoch}/{args.epochs}")
@@ -351,17 +323,6 @@ def main() -> None:
             f"val_auc={val_metrics['roc_auc']:.4f}"
         )
 
-        history.append(
-            EpochResult(
-                epoch=epoch,
-                train_loss=train_loss,
-                train_acc=train_acc,
-                val_loss=val_metrics["loss"],
-                val_acc=val_metrics["accuracy"],
-                val_auc=val_metrics["roc_auc"],
-            )
-        )
-
         if val_metrics["accuracy"] > best_acc:
             best_acc = val_metrics["accuracy"]
             best_state = {
@@ -378,7 +339,6 @@ def main() -> None:
     artifacts_path = Path(args.artifacts_dir)
     save_artifacts(
         model=model,
-        history=tuple(history),
         artifacts_dir=artifacts_path,
     )
 

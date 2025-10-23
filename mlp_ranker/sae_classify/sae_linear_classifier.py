@@ -11,8 +11,8 @@
 使用示例：
     python mlp_ranker/sae_classify/sae_linear_classifier.py \\
         --input dataset/train_embeddings.csv \\
-        --checkpoint mlp_ranker/sae_classify/artifacts/sae_tie_split.pt \\
-        --selection effect --topk 12 --linear-output mlp_ranker/sae_classify/artifacts/tie_linear_effect_top12.npz
+        --checkpoint mlp_ranker/artifacts/sae_tie_split.pt \\
+        --selection effect --topk 12 --linear-output mlp_ranker/artifacts/tie_linear_effect_top12.npz
 """
 
 from __future__ import annotations
@@ -511,7 +511,7 @@ def load_linear_classifier_artifact(path: Path):
 def main() -> None:
     parser = argparse.ArgumentParser(description="使用SAE隐层特征训练平局/非平局线性分类器")
     parser.add_argument('--input', type=str, default=None, help='输入嵌入CSV路径，默认 dataset/train_embeddings.csv')
-    parser.add_argument('--checkpoint', type=str, default=None, help='sae_tie_split.py 保存的SAE检查点路径，默认 artifacts/sae_tie_split.pt')
+    parser.add_argument('--checkpoint', type=str, default=None, help='sae_tie_split.py 保存的SAE检查点路径，默认 mlp_ranker/artifacts/sae_tie_split.pt')
     parser.add_argument('--device', type=str, default='auto', choices=['auto', 'cpu', 'cuda', 'mps'], help='选择计算设备')
     parser.add_argument('--seed', type=int, default=42, help='随机种子')
     parser.add_argument('--selection', type=str, default='effect', choices=['all', 'effect', 'l1', 'manual'], help='特征选择策略')
@@ -536,7 +536,7 @@ def main() -> None:
 
     script_dir = THIS_FILE.parent
     default_csv = (script_dir / '../../dataset/train_embeddings.csv').resolve()
-    default_ckpt = (script_dir / 'artifacts/sae_tie_split.pt').resolve()
+    default_ckpt = (script_dir.parent / 'artifacts/sae_tie_split.pt').resolve()
 
     csv_path = Path(args.input).expanduser().resolve() if args.input else default_csv
     model_path = Path(args.checkpoint).expanduser().resolve() if args.checkpoint else default_ckpt
@@ -573,7 +573,7 @@ def main() -> None:
     print(f"  Thr   : {metrics.get('threshold', 0.5):.3f}")
     print(f"  CM    :\n{metrics['cm']}")
 
-    auto_output_path = (script_dir / 'artifacts/sae_linear_classifier_latest.npz').resolve()
+    auto_output_path = (script_dir.parent / 'artifacts/sae_linear_classifier_latest.npz').resolve()
     target_output = Path(args.linear_output).expanduser().resolve() if args.linear_output is not None else auto_output_path
     if args.linear_output is None:
         print(f"[保存] 未指定 --linear-output，自动写入默认路径：{target_output}")
