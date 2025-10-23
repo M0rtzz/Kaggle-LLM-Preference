@@ -54,3 +54,4 @@ env/
 # 其他
 *.log
 .ipynb_checkpoints/
+artifacts/

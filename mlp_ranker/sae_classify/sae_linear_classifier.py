@@ -35,7 +35,9 @@ except ImportError:
     add_safe_globals = None
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, roc_auc_score, f1_score, precision_score, recall_score, confusion_matrix
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import train_test_split, StratifiedKFold
+from sklearn.preprocessing import StandardScaler
+from sklearn.pipeline import make_pipeline
 
 import sys
 
@@ -200,7 +202,142 @@ def select_features(
     raise ValueError(f"未知的特征选择策略：{strategy}")
 
 
-def train_linear_classifier(X: np.ndarray, y: np.ndarray, seed: int) -> Tuple[LogisticRegression, dict]:
+def _evaluate_at_threshold(y_true: np.ndarray, prob: np.ndarray, threshold: float) -> dict:
+    """
+    在给定阈值下计算二分类评估指标。
+
+    参数：
+        y_true: 真实标签（0/1）。
+        prob: 预测为正类（tie=1）的概率。
+        threshold: 判定为正类的概率阈值。
+    返回：
+        指标字典（acc/auc/f1/precision/recall/cm/threshold）。
+    """
+    pred = (prob >= threshold).astype(int)
+    return {
+        'acc': accuracy_score(y_true, pred),
+        'auc': roc_auc_score(y_true, prob) if len(np.unique(y_true)) == 2 else 0.0,
+        'f1': f1_score(y_true, pred, zero_division=0),
+        'precision': precision_score(y_true, pred, zero_division=0),
+        'recall': recall_score(y_true, pred, zero_division=0),
+        'cm': confusion_matrix(y_true, pred, labels=[0, 1]),
+        'threshold': float(threshold),
+    }
+
+
+def _find_best_threshold(y_true: np.ndarray, prob: np.ndarray, metric: str = 'f1') -> float:
+    """
+    在一组候选阈值上搜索最优阈值。默认最大化 F1。
+
+    说明：
+        - 候选集采用密集网格（0.05 ~ 0.95，步长 0.01），保证稳定性。
+        - 若度量不是 'f1'，则回退为 0.5。
+    """
+    if metric != 'f1':
+        return 0.5
+    grid = np.linspace(0.05, 0.95, 91)
+    best_thr = 0.5
+    best_score = -1.0
+    for t in grid:
+        pred = (prob >= t).astype(int)
+        s = f1_score(y_true, pred, zero_division=0)
+        if s > best_score:
+            best_score = s
+            best_thr = float(t)
+    return best_thr
+
+
+def _cv_select_logreg(
+    X: np.ndarray,
+    y: np.ndarray,
+    seed: int,
+    cv_splits: int = 3,
+    objective: str = 'auc',
+) -> dict:
+    """
+    使用分层K折交叉验证在小网格上选择逻辑回归超参数。
+
+    策略：
+        - 标准化 + LogisticRegression（class_weight='balanced'）。
+        - 网格：
+            • solver=liblinear, penalty in {l2, l1}, C∈{0.1, 1, 3, 10}
+            • solver=saga, penalty in {l2, l1, elasticnet}, C∈{0.1, 1, 3}, l1_ratio∈{0.2, 0.5, 0.8}（仅elasticnet）
+        - 目标：平均 AUC（若 objective='auc'），并用平均F1做平手破除。
+
+    返回：
+        best（dict）：包含 'solver'/'penalty'/'C'/('l1_ratio' 可选)。
+    复杂度：O(候选数 × 折数 × 拟合成本)，在本维度下开销可接受。
+    """
+    skf = StratifiedKFold(n_splits=cv_splits, shuffle=True, random_state=seed)
+    candidates: List[dict] = []
+    for solver, penalty, Cs in [
+        ('liblinear', 'l2', [0.1, 1, 3, 10]),
+        ('liblinear', 'l1', [0.1, 1, 3]),
+        ('saga', 'l2', [0.1, 1, 3]),
+        ('saga', 'l1', [0.1, 1, 3]),
+    ]:
+        for C in Cs:
+            candidates.append({'solver': solver, 'penalty': penalty, 'C': C})
+    # elasticnet（仅 saga）
+    for C in [0.1, 1, 3]:
+        for r in [0.2, 0.5, 0.8]:
+            candidates.append({'solver': 'saga', 'penalty': 'elasticnet', 'C': C, 'l1_ratio': r})
+
+    def _score_candidate(params: dict) -> Tuple[float, float]:
+        aucs: List[float] = []
+        f1s: List[float] = []
+        for tr_idx, va_idx in skf.split(X, y):
+            X_tr, X_va = X[tr_idx], X[va_idx]
+            y_tr, y_va = y[tr_idx], y[va_idx]
+            pipe = make_pipeline(
+                StandardScaler(with_mean=True, with_std=True),
+                LogisticRegression(
+                    max_iter=1000,
+                    class_weight='balanced',
+                    solver=params['solver'],
+                    penalty=params['penalty'],
+                    C=params['C'],
+                    l1_ratio=params.get('l1_ratio', None),
+                    random_state=seed,
+                ),
+            )
+            pipe.fit(X_tr, y_tr)
+            prob = pipe.predict_proba(X_va)[:, 1]
+            # 阈值使用 0.5（仅用于CV比较），目标主用AUC
+            pred = (prob >= 0.5).astype(int)
+            if len(np.unique(y_va)) == 2:
+                aucs.append(roc_auc_score(y_va, prob))
+            else:
+                aucs.append(0.0)
+            f1s.append(f1_score(y_va, pred, zero_division=0))
+        return float(np.mean(aucs)), float(np.mean(f1s))
+
+    best = None
+    best_auc = -1.0
+    best_f1 = -1.0
+    for p in candidates:
+        auc_mean, f1_mean = _score_candidate(p)
+        if objective == 'auc':
+            better = (auc_mean > best_auc) or (np.isclose(auc_mean, best_auc) and f1_mean > best_f1)
+        else:
+            better = (f1_mean > best_f1) or (np.isclose(f1_mean, best_f1) and auc_mean > best_auc)
+        if better:
+            best = p
+            best_auc = auc_mean
+            best_f1 = f1_mean
+    assert best is not None
+    return best
+
+
+def train_linear_classifier(
+    X: np.ndarray,
+    y: np.ndarray,
+    seed: int,
+    tune: bool = False,
+    cv_splits: int = 3,
+    objective: str = 'auc',
+    threshold_metric: str = 'f1',
+) -> Tuple[object, dict]:
     """
     训练逻辑回归线性分类器并返回评估指标。
 
@@ -216,24 +353,69 @@ def train_linear_classifier(X: np.ndarray, y: np.ndarray, seed: int) -> Tuple[Lo
         X, y, test_size=0.2, random_state=seed, stratify=y
     )
 
-    clf = LogisticRegression(max_iter=200, class_weight='balanced', solver='liblinear')
-    clf.fit(X_train, y_train)
+    # 默认配置（与原实现保持一致的起点）
+    base_params = {'solver': 'liblinear', 'penalty': 'l2', 'C': 1.0}
+    best_params = base_params
 
-    prob = clf.predict_proba(X_test)[:, 1]
-    pred = (prob >= 0.5).astype(int)
+    if tune:
+        print(f"[调参] 启用CV超参搜索：cv={cv_splits}, objective={objective}")
+        best_params = _cv_select_logreg(X_train, y_train, seed=seed, cv_splits=cv_splits, objective=objective)
+        print(f"[调参] 最优参数：{best_params}")
 
-    metrics = {
-        'acc': accuracy_score(y_test, pred),
-        'auc': roc_auc_score(y_test, prob) if len(np.unique(y_test)) == 2 else 0.0,
-        'f1': f1_score(y_test, pred, zero_division=0),
-        'precision': precision_score(y_test, pred, zero_division=0),
-        'recall': recall_score(y_test, pred, zero_division=0),
-        'cm': confusion_matrix(y_test, pred, labels=[0, 1]),
-    }
-    return clf, metrics
+    # 使用标准化 + 最优参数拟合最终模型
+    final_clf = LogisticRegression(
+        max_iter=1000,
+        class_weight='balanced',
+        solver=best_params['solver'],
+        penalty=best_params['penalty'],
+        C=best_params['C'],
+        l1_ratio=best_params.get('l1_ratio', None),
+        random_state=seed,
+    )
+    pipe = make_pipeline(StandardScaler(with_mean=True, with_std=True), final_clf)
+    pipe.fit(X_train, y_train)
+
+    # 在训练集上构造一个小验证集用于阈值选择（避免在测试集上调阈值）
+    thr = 0.5
+    if tune and threshold_metric in {'f1'} and len(np.unique(y_train)) == 2:
+        X_sub, X_val, y_sub, y_val = train_test_split(
+            X_train, y_train, test_size=0.2, random_state=seed, stratify=y_train
+        )
+        pipe_sub = make_pipeline(StandardScaler(with_mean=True, with_std=True),
+                                 LogisticRegression(
+                                     max_iter=1000,
+                                     class_weight='balanced',
+                                     solver=best_params['solver'],
+                                     penalty=best_params['penalty'],
+                                     C=best_params['C'],
+                                     l1_ratio=best_params.get('l1_ratio', None),
+                                     random_state=seed,
+                                 ))
+        pipe_sub.fit(X_sub, y_sub)
+        prob_val = pipe_sub.predict_proba(X_val)[:, 1]
+        thr = _find_best_threshold(y_val, prob_val, metric=threshold_metric)
+        print(f"[阈值] 基于训练验证集选择最优阈值={thr:.3f}（度量={threshold_metric}）")
+
+    # 测试集评估
+    prob = pipe.predict_proba(X_test)[:, 1]
+    metrics = _evaluate_at_threshold(y_test, prob, threshold=thr)
+    return pipe, metrics
 
 
-def save_linear_classifier(path: Path, clf: LogisticRegression, feature_idx: np.ndarray, metrics: dict) -> None:
+def _unwrap_lr_from_estimator(est) -> LogisticRegression:
+    """从可能的Pipeline中取出最终的 LogisticRegression。"""
+    # sklearn Pipeline: make_pipeline(StandardScaler, LogisticRegression)
+    try:
+        from sklearn.pipeline import Pipeline  # 局部导入避免静态依赖冲突
+    except Exception:  # pragma: no cover
+        Pipeline = None  # type: ignore
+    if Pipeline is not None and isinstance(est, Pipeline):
+        # make_pipeline 默认步骤名为 'standardscaler' 和 'logisticregression'
+        return est.named_steps['logisticregression']  # type: ignore[return-value]
+    return est  # type: ignore[return-value]
+
+
+def save_linear_classifier(path: Path, clf, feature_idx: np.ndarray, metrics: dict) -> None:
     """
     将线性分类器参数与评估指标保存为 .npz 文件。
 
@@ -245,10 +427,11 @@ def save_linear_classifier(path: Path, clf: LogisticRegression, feature_idx: np.
     """
     path = path.expanduser().resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
+    lr = _unwrap_lr_from_estimator(clf)
     np.savez(
         path,
-        coef=clf.coef_,
-        intercept=clf.intercept_,
+        coef=lr.coef_,
+        intercept=lr.intercept_,
         feature_indices=feature_idx,
         metrics=metrics,
     )
@@ -266,6 +449,10 @@ def main() -> None:
     parser.add_argument('--feature-indices', type=str, default=None, help='手动指定特征索引，逗号分隔（配合 selection=manual）')
     parser.add_argument('--normalize', action='store_true', default=True, help='加载嵌入时是否做L2归一化')
     parser.add_argument('--linear-output', type=str, default=None, help='可选：保存线性分类器参数的 .npz 路径')
+    parser.add_argument('--tune', action='store_true', default=False, help='启用CV超参搜索与阈值调优（更高耗时，通常更好性能）')
+    parser.add_argument('--cv', type=int, default=3, help='CV折数（--tune 生效）')
+    parser.add_argument('--objective', type=str, default='auc', choices=['auc', 'f1'], help='CV选择目标（AUC或F1）')
+    parser.add_argument('--threshold-metric', type=str, default='f1', choices=['f1', 'none'], help='阈值调优目标（默认F1；none表示固定0.5）')
 
     args = parser.parse_args()
 
@@ -301,7 +488,11 @@ def main() -> None:
 
     X = z[:, feature_idx]
     y_binary = (labels == 2).astype(int)
-    clf, metrics = train_linear_classifier(X, y_binary, args.seed)
+    clf, metrics = train_linear_classifier(
+        X, y_binary, args.seed,
+        tune=args.tune, cv_splits=args.cv, objective=args.objective,
+        threshold_metric=(None if args.threshold_metric == 'none' else args.threshold_metric) or 'f1',
+    )
 
     print("\n[评估] 线性分类结果（tie=1, non-tie=0）")
     print(f"  Acc   : {metrics['acc']:.4f}")
@@ -309,10 +500,14 @@ def main() -> None:
     print(f"  F1    : {metrics['f1']:.4f}")
     print(f"  Prec  : {metrics['precision']:.4f}")
     print(f"  Recall: {metrics['recall']:.4f}")
+    print(f"  Thr   : {metrics.get('threshold', 0.5):.3f}")
     print(f"  CM    :\n{metrics['cm']}")
 
-    if args.linear_output is not None:
-        save_linear_classifier(Path(args.linear_output), clf, feature_idx, metrics)
+    auto_output_path = (script_dir / 'artifacts/sae_linear_classifier_latest.npz').resolve()
+    target_output = Path(args.linear_output).expanduser().resolve() if args.linear_output is not None else auto_output_path
+    if args.linear_output is None:
+        print(f"[保存] 未指定 --linear-output，自动写入默认路径：{target_output}")
+    save_linear_classifier(target_output, clf, feature_idx, metrics)
 
 
 if __name__ == '__main__':

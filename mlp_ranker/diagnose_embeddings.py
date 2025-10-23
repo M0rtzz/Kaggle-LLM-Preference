@@ -17,7 +17,7 @@ from typing import Tuple
 import numpy as np
 import torch
 import torch.nn.functional as F
-from train_mlp_ranker import read_embedding_csv
+from train_two_header_classify import read_embedding_csv
 
 
 # ==========================
