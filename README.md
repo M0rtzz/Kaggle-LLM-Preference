@@ -403,18 +403,3 @@ pip install pandas torch transformers tqdm numpy scikit-learn
 - [Qwen3-Embedding 模型](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B)
 - [稀疏自编码器（SAE）原理](https://transformer-circuits.pub/2023/monosemantic-features)
 
----
-
-## 引用与致谢
-
-本项目参考了以下研究工作：
-
-1. **Focal Loss** - Lin et al. (2017): 处理类别不平衡
-2. **PCGrad** - Yu et al. (2020): 多任务学习梯度冲突抑制
-3. **Sparse Autoencoders** - Anthropic (2023): 可解释性特征发现
-
----
-
-## 许可证
-
-MIT License
