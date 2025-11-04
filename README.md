@@ -51,10 +51,18 @@
 
 ### 第六阶段：联合训练与集成（提交 #b2dccba - #289da5e）
 - ✅ 文件夹格式整理：明确区分 `explore/` 与 `sae_classify/`
-- 🎯 **终极方案**：联合训练 SAE 线性平局头与 BinaryRanker 胜负头（`train_three_class_joint.py`）
+- ✅ 联合训练方案：SAE 线性平局头与 BinaryRanker 胜负头（`train_three_class_joint.py`）
+- ✅ Transformer 联合训练方案（`train_three_class_transformer.py`）
 - ✅ 调整联合模型的 logit 尺度，平衡平局/胜负预测
 - ✅ 合并 PR #1：investigate-joint-training-impact-on-model-performance
 - 💡 **核心理念**：SAE 负责平局判别（稀疏特征），BinaryRanker 负责胜负判别（密集差分特征）
+
+### 第七阶段：级联推理方案（当前最佳）
+- 🏆 **终极方案**：级联三分类推理（`eval_three_class_cascade.py`）
+- ✅ 完全解耦平局判定与胜负判定的推理流程
+- ✅ 第一步：SAE 线性分类器判定平局/非平局
+- ✅ 第二步：无平局二分类模型判定 A 赢/B 赢
+- 💡 **核心优势**：彻底避免梯度冲突，各模型专注单一任务，性能最优
 
 ## 项目结构
 
@@ -71,13 +79,15 @@
 │   │   ├── train_two_header_classify.py       # 方案B：双头输出（Tie头+Winner头）
 │   │   ├── train_two_stage_ranker.py          # 方案C：两阶段训练（TieNet+WinnerNet）
 │   │   ├── train_binary_with_uncertainty.py   # 方案D：二分类+不确定性建模
-│   │   └── train_binary_no_tie.py             # 方案E：纯二分类（忽略平局）
+│   │   └── train_binary_no_tie.py             # 方案E：无平局二分类（级联方案依赖）
 │   ├── sae_classify/          # SAE稀疏自编码器方案
 │   │   ├── sae_tie_split.py                   # SAE平局/非平局特征分离训练
 │   │   └── sae_linear_classifier.py           # SAE线性分类器训练
-│   ├── train_three_class_joint.py  # ⭐ 当前主力：联合训练SAE+BinaryRanker
-│   ├── diagnose_embeddings.py      # 嵌入质量诊断工具
-│   └── README.md                   # 详细技术文档
+│   ├── eval_three_class_cascade.py  # 🏆 当前最佳：级联三分类推理
+│   ├── train_three_class_joint.py   # 联合训练SAE+BinaryRanker（备选方案）
+│   ├── train_three_class_transformer.py  # Transformer联合训练（实验方案）
+│   ├── diagnose_embeddings.py       # 嵌入质量诊断工具
+│   └── README.md                    # 详细技术文档
 ├── process_embeddings.py      # embedding 生成脚本
 └── test_model.py              # 模型加载测试脚本
 ```
@@ -107,7 +117,101 @@ python process_embeddings.py --batch-size 200
 
 本项目演进过程中探索了多种架构，当前推荐方案：
 
-### 🏆 当前主力方案：联合训练SAE+BinaryRanker
+### 🏆 当前最佳方案：级联三分类推理
+
+**文件**：`mlp_ranker/eval_three_class_cascade.py`
+
+**核心架构**：
+```
+第一步：平局判定
+  输入特征 → SAE编码 → 线性分类器 → P(tie)
+  if P(tie) >= threshold: 预测 = 平局
+
+第二步：胜负判定（仅对非平局样本）
+  输入特征 → 无平局二分类模型 → P(A wins)
+  预测 = A赢 或 B赢
+
+最终输出：三分类标签（0=A赢，1=B赢，2=平局）
+```
+
+**设计理念**：
+1. **完全解耦**：平局判定与胜负判定在推理时完全分离，无梯度冲突
+2. **专注单一任务**：
+   - SAE 线性分类器专注平局判别（二分类：tie vs non-tie）
+   - 无平局二分类模型专注胜负判别（二分类：A wins vs B wins）
+3. **级联推理**：先判定是否平局，非平局样本再进行胜负判定
+4. **最优性能**：各模型专注单一任务，避免多任务学习的权衡
+
+**完整训练流程（三步）**：
+
+#### 步骤1：训练 SAE 稀疏自编码器
+
+```bash
+python mlp_ranker/sae_classify/sae_tie_split.py \
+  --input dataset/train_embeddings.csv \
+  --hidden-dim 512 \
+  --topk 16 \
+  --epochs 20 \
+  --batch-size 512 \
+  --normalize \
+  --output mlp_ranker/artifacts/sae_tie_split.pt
+```
+
+**说明**：训练 Batch Top-K 稀疏自编码器，用于提取平局判别的稀疏特征
+
+#### 步骤2：训练 SAE 线性分类器（平局判定）
+
+```bash
+python mlp_ranker/sae_classify/sae_linear_classifier.py \
+  --input dataset/train_embeddings.csv \
+  --checkpoint mlp_ranker/artifacts/sae_tie_split.pt \
+  --selection effect \
+  --topk 16 \
+  --epochs 10 \
+  --batch-size 512 \
+  --linear-output mlp_ranker/artifacts/sae_linear_classifier_latest.npz
+```
+
+**说明**：在 SAE 隐层激活上训练线性分类器，专门用于平局/非平局二分类
+
+#### 步骤3：训练无平局二分类模型（胜负判定）
+
+```bash
+python mlp_ranker/explore/train_binary_no_tie.py \
+  --input dataset/train_embeddings.csv \
+  --epochs 20 \
+  --batch-size 256 \
+  --lr 5e-4 \
+  --artifacts-dir mlp_ranker/artifacts
+```
+
+**说明**：仅使用非平局样本训练二分类模型，专门用于 A 赢/B 赢判定
+
+#### 推理阶段：级联三分类评估
+
+```bash
+python mlp_ranker/eval_three_class_cascade.py \
+  --input dataset/train_embeddings.csv \
+  --sae-checkpoint mlp_ranker/artifacts/sae_tie_split.pt \
+  --tie-linear mlp_ranker/artifacts/sae_linear_classifier_latest.npz \
+  --winner-model mlp_ranker/artifacts/binary_no_tie_model.pt
+```
+
+**可选参数**：
+- `--override-tie-threshold 0.5`：覆盖线性分类器的默认阈值
+- `--device cuda`：指定计算设备
+
+**优势总结**：
+- ✅ 完全解耦平局判定与胜负判定，无梯度冲突
+- ✅ 各模型专注单一任务，训练稳定
+- ✅ 推理流程清晰，易于调优
+- ✅ 平局召回率和胜负准确率均优于联合训练方案
+
+---
+
+### 📚 其他训练方案
+
+#### 方案1：联合训练 SAE+BinaryRanker
 
 **文件**：`mlp_ranker/train_three_class_joint.py`
 
@@ -124,31 +228,21 @@ python process_embeddings.py --batch-size 200
       预测 = argmax(softmax(winner_logits))
 ```
 
-**设计理念**：
-1. **SAE（稀疏自编码器）**负责平局判别
-   - 使用 Top-K 稀疏门控，自动发现平局判别的关键特征组合
-   - 仅使用高维稀疏激活中的 Top-16 特征
-   - 可选特征选择：effect size / L1 logistic / manual
-
-2. **BinaryRanker**负责胜负判别
-   - 使用密集差分特征：[v1-v2, |v1-v2|, v1⊙v2]
-   - 二分类头：P(A wins) vs P(B wins)
-   - 结合双线性相似度增强判别能力
-
 **训练命令**：
 ```bash
-# 完整训练
+# 步骤1：训练SAE自编码器（同级联方案步骤1）
+python mlp_ranker/sae_classify/sae_tie_split.py \
+  --input dataset/train_embeddings.csv \
+  --hidden-dim 512 --topk 16 \
+  --epochs 20 --batch-size 512
+
+# 步骤2：联合训练三分类模型
 python mlp_ranker/train_three_class_joint.py \
   --input dataset/train_embeddings.csv \
   --checkpoint mlp_ranker/artifacts/sae_tie_split.pt \
   --epochs 15 --batch-size 512 \
   --lr 1e-4 --normalize \
   --selection effect --topk 16
-
-# 快速测试
-python mlp_ranker/train_three_class_joint.py \
-  --input dataset/train_embeddings.csv \
-  --epochs 5 --test-size 0.3
 ```
 
 **关键参数**：
@@ -156,14 +250,55 @@ python mlp_ranker/train_three_class_joint.py \
 - `--selection`：SAE特征选择策略（effect/l1/manual/all）
 - `--topk`：保留的Top-K SAE隐层特征数
 - `--normalize`：输入embedding L2归一化（强烈推荐）
-- `--tie-loss-weight`：平局损失权重（默认1.0）
-- `--winner-loss-weight`：胜负损失权重（默认1.0）
-- `--tie-logit-scale`：平局logit缩放因子（默认1.0）
-- `--winner-logit-scale`：胜负logit缩放因子（默认1.0）
+- `--tie-loss-weight 1.0`：平局损失权重
+- `--winner-loss-weight 1.0`：胜负损失权重
+- `--tie-logit-scale 1.0`：平局logit缩放因子
+- `--winner-logit-scale 1.0`：胜负logit缩放因子
+
+**特点**：
+- ✅ SAE稀疏特征负责平局判别
+- ✅ BinaryRanker密集差分特征负责胜负判别
+- ⚠️ 存在多任务学习的梯度权衡问题
 
 ---
 
-### 📚 历史探索方案（存放于 `mlp_ranker/explore/`）
+#### 方案2：Transformer 联合训练（实验）
+
+**文件**：`mlp_ranker/train_three_class_transformer.py`
+
+**默认超参（已内置，直接运行即可）**：
+- `--epochs 12`，`--lr 3e-4`，`--weight-decay 1e-2`
+- `--label-smoothing 0.05`，`--val-metric macro_f1`
+- `--transformer-layers 1`，`--transformer-dim 128`，`--transformer-ffn-dim 256`，`--transformer-dropout 0.3`
+- 学习率调度：Warmup(2 epoch) + Cosine
+
+**运行**：
+```bash
+python mlp_ranker/train_three_class_transformer.py \
+  --input dataset/train_embeddings.csv \
+  --checkpoint mlp_ranker/artifacts/sae_tie_split.pt
+```
+
+**说明**：该脚本联合训练 Transformer 胜负头 + SAE 线性平局头。为抑制过拟合，默认降低模型容量并增强正则；引入 Warmup+Cosine 调度与标签平滑。
+
+**可选增强**（默认关闭）：
+- 层级后处理阈值：`--tie-margin 0.15`（示例）
+  - 规则：若 `max(PA,PB) - PTie < margin` 判为平局；可显著提升 Tie 召回。
+- Focal Loss：`--loss focal --focal-gamma 1.5`（建议与 `--label-smoothing 0.0` 搭配）
+- Tie 头专用 Dropout：`--tie-dropout 0.2`（不设则与 Transformer dropout 一致）
+
+**平局优先的参考命令**：
+```bash
+python mlp_ranker/train_three_class_transformer.py \
+  --input dataset/train_embeddings.csv \
+  --checkpoint mlp_ranker/artifacts/sae_tie_split.pt \
+  --class-weight manual --manual-class-weights 0.95,0.95,1.6 \
+  --label-smoothing 0.0 --val-metric tie_f1 --tie-margin 0.15
+```
+
+---
+
+#### 方案3：历史探索方案（存放于 `mlp_ranker/explore/`）
 
 **方案A：经典三分类** (`train_three_class_classify.py`)
 - 直接输出 3-way softmax
@@ -185,81 +320,20 @@ python mlp_ranker/train_three_class_joint.py \
 
 **方案E：纯二分类** (`train_binary_no_tie.py`)
 - 完全忽略平局，仅判别胜负
-- ❌ 不适用于本竞赛（需预测平局）
-
----
-
-### 🧪 Transformer 联合训练（实验）
-
-**文件**：`mlp_ranker/train_three_class_transformer.py`
-
-**默认超参（已内置，直接运行即可）**：
-- `--epochs 12`，`--lr 3e-4`，`--weight-decay 1e-2`
-- `--label-smoothing 0.05`，`--val-metric macro_f1`
-- `--transformer-layers 1`，`--transformer-dim 128`，`--transformer-ffn-dim 256`，`--transformer-dropout 0.3`
-- 学习率调度：Warmup(2 epoch) + Cosine
-
-**运行**：
-```bash
-python mlp_ranker/train_three_class_transformer.py \
-  --input dataset/train_embeddings.csv \
-  --checkpoint mlp_ranker/artifacts/sae_tie_split.pt
-```
-
-说明：该脚本联合训练 Transformer 胜负头 + SAE 线性平局头。为抑制过拟合，默认降低模型容量并增强正则；引入 Warmup+Cosine 调度与标签平滑。
-
-可选增强（默认关闭）：
-- 层级后处理阈值：`--tie-margin 0.15`（示例）
-  - 规则：若 `max(PA,PB) - PTie < margin` 判为平局；可显著提升 Tie 召回。
-- Focal Loss：`--loss focal --focal-gamma 1.5`（建议与 `--label-smoothing 0.0` 搭配）
-- Tie 头专用 Dropout：`--tie-dropout 0.2`（不设则与 Transformer dropout 一致）
-
-平局优先的参考命令：
-```bash
-python mlp_ranker/train_three_class_transformer.py \
-  --input dataset/train_embeddings.csv \
-  --checkpoint mlp_ranker/artifacts/sae_tie_split.pt \
-  --class-weight manual --manual-class-weights 0.95,0.95,1.6 \
-  --label-smoothing 0.0 --val-metric tie_f1 --tie-margin 0.15
-```
-
-### 🔬 SAE稀疏自编码器方案（存放于 `mlp_ranker/sae_classify/`）
-
-**SAE平局/非平局特征分离** (`sae_tie_split.py`)
-- 训练 Batch Top-K SAE 自编码器
-- 分析平局/非平局样本的隐层激活模式
-- 统计差异最明显的 Top-K 特征
-
-**训练命令**：
-```bash
-python mlp_ranker/sae_classify/sae_tie_split.py \
-  --input dataset/train_embeddings.csv \
-  --hidden-dim 512 --topk 16 \
-  --epochs 20 --batch-size 512
-```
-
-**SAE线性分类器** (`sae_linear_classifier.py`)
-- 加载预训练SAE，冻结编码器
-- 在SAE隐层激活上训练线性分类器
-- 支持特征选择：effect size / L1 regularization / manual
-
-**训练命令**：
-```bash
-python mlp_ranker/sae_classify/sae_linear_classifier.py \
-  --checkpoint mlp_ranker/artifacts/sae_tie_split.pt \
-  --selection effect --topk 16
-```
+- ✅ 作为级联方案的第二步使用
 
 ---
 
 ### 方案对比
 
-| 方案 | 平局建模 | 胜负建模 | 稳定性 | 平局召回 | 推荐场景 |
-|------|---------|---------|--------|---------|---------|
-| **联合训练SAE+BR** | SAE稀疏特征 | BinaryRanker密集差分 | ⭐⭐⭐⭐⭐ | ⭐⭐⭐⭐⭐ | **生产推荐** |
-| 双头输出（explore） | Tie头MLP | Winner头MLP | ⭐⭐⭐⭐ | ⭐⭐⭐ | 探索基线 |
-| 两阶段（explore） | TieNet独立 | WinnerNet独立 | ⭐⭐⭐⭐⭐ | ⭐⭐⭐⭐ | 性能对比 |
-| 二分类+不确定性 | 隐式（不确定区间） | 显式二分类 | ⭐⭐⭐ | ⭐⭐ | 快速实验 |
+| 方案 | 平局建模 | 胜负建模 | 稳定性 | 平局召回 | 性能 | 推荐场景 |
+|------|---------|---------|--------|---------|------|---------|
+| **级联推理** | SAE线性分类器（独立） | 无平局二分类（独立） | ⭐⭐⭐⭐⭐ | ⭐⭐⭐⭐⭐ | ⭐⭐⭐⭐⭐ | **生产推荐** |
+| 联合训练SAE+BR | SAE稀疏特征 | BinaryRanker密集差分 | ⭐⭐⭐⭐ | ⭐⭐⭐⭐ | ⭐⭐⭐⭐ | 快速实验 |
+| Transformer联合训练 | SAE线性头 | Transformer | ⭐⭐⭐ | ⭐⭐⭐ | ⭐⭐⭐ | 探索实验 |
+| 双头输出（explore） | Tie头MLP | Winner头MLP | ⭐⭐⭐⭐ | ⭐⭐⭐ | ⭐⭐⭐ | 探索基线 |
+| 两阶段（explore） | TieNet独立 | WinnerNet独立 | ⭐⭐⭐⭐⭐ | ⭐⭐⭐⭐ | ⭐⭐⭐⭐ | 性能对比 |
+| 二分类+不确定性 | 隐式（不确定区间） | 显式二分类 | ⭐⭐⭐ | ⭐⭐ | ⭐⭐ | 快速实验 |
 
 详细文档见 `mlp_ranker/README.md`
 
@@ -277,14 +351,13 @@ python mlp_ranker/sae_classify/sae_linear_classifier.py \
    - 平局判定本质：评估"难以区分A和B"的程度
    - 胜负判定本质：在非平局前提下，评估"A相对B的优势"
 
-3. **稀疏特征 vs 密集特征**
+3. **级联推理 vs 联合训练**
+   - **级联推理**：完全解耦，各模型专注单一任务 → ✅ 性能最优
+   - **联合训练**：共享部分特征，存在梯度权衡 → ⚠️ 需要精细调参
+
+4. **稀疏特征 vs 密集特征**
    - **平局判别**：需要少量关键特征组合（相似度、一致性指标）→ SAE稀疏编码
    - **胜负判别**：需要全局差分信息（方向性、幅度）→ 密集差分特征
-
-4. **logit尺度校准的重要性**
-   - SAE线性头输出：logit尺度受稀疏特征范围影响
-   - BinaryRanker输出：logit尺度受MLP深度和激活函数影响
-   - 需要独立调整 `--tie-logit-scale` 和 `--winner-logit-scale` 平衡两者
 
 ### 🛠️ 嵌入质量诊断工具
 
@@ -332,39 +405,58 @@ python mlp_ranker/diagnose_embeddings.py \
   --input dataset/train_embeddings.csv
 ```
 
-### 第三步：选择训练方案
+### 第三步：训练级联推理方案（推荐）
 
-#### 方案1：联合训练 SAE+BinaryRanker（推荐）
+#### 步骤1：训练 SAE 自编码器
 
-**步骤1：训练SAE自编码器**
 ```bash
 python mlp_ranker/sae_classify/sae_tie_split.py \
   --input dataset/train_embeddings.csv \
   --hidden-dim 512 --topk 16 \
-  --epochs 20 --batch-size 512
+  --epochs 20 --batch-size 512 \
+  --output mlp_ranker/artifacts/sae_tie_split.pt
 ```
 
-**步骤2：联合训练三分类模型**
+#### 步骤2：训练 SAE 线性分类器
+
+```bash
+python mlp_ranker/sae_classify/sae_linear_classifier.py \
+  --input dataset/train_embeddings.csv \
+  --checkpoint mlp_ranker/artifacts/sae_tie_split.pt \
+  --selection effect --topk 16 \
+  --linear-output mlp_ranker/artifacts/sae_linear_classifier_latest.npz
+```
+
+#### 步骤3：训练无平局二分类模型
+
+```bash
+python mlp_ranker/explore/train_binary_no_tie.py \
+  --input dataset/train_embeddings.csv \
+  --epochs 20 --batch-size 256
+```
+
+#### 步骤4：级联推理评估
+
+```bash
+python mlp_ranker/eval_three_class_cascade.py \
+  --input dataset/train_embeddings.csv \
+  --sae-checkpoint mlp_ranker/artifacts/sae_tie_split.pt \
+  --tie-linear mlp_ranker/artifacts/sae_linear_classifier_latest.npz \
+  --winner-model mlp_ranker/artifacts/binary_no_tie_model.pt
+```
+
+### 备选方案：联合训练 SAE+BinaryRanker
+
+#### 步骤1：训练SAE自编码器（同上）
+
+#### 步骤2：联合训练三分类模型
+
 ```bash
 python mlp_ranker/train_three_class_joint.py \
   --input dataset/train_embeddings.csv \
   --checkpoint mlp_ranker/artifacts/sae_tie_split.pt \
   --epochs 15 --batch-size 512 \
   --selection effect --topk 16
-```
-
-#### 方案2：探索历史方案（对比实验）
-
-```bash
-# 双头输出
-python mlp_ranker/explore/train_two_header_classify.py \
-  --input dataset/train_embeddings.csv \
-  --epochs 15 --normalize
-
-# 两阶段训练
-python mlp_ranker/explore/train_two_stage_ranker.py \
-  --input dataset/train_embeddings.csv \
-  --epochs 15 --normalize --use-pcgrad
 ```
 
 ---
@@ -398,6 +490,7 @@ pip install pandas torch transformers tqdm numpy scikit-learn
 
 ### Q2: 平局召回率为0？
 **A**: 阈值设置问题：
+- 级联方案：调整 `--override-tie-threshold`（0.5 → 0.4）
 - 联合训练方案：降低 `--tie-threshold`（默认0.5 → 0.4）
 - 检查训练日志中的平局样本统计
 
@@ -407,11 +500,24 @@ pip install pandas torch transformers tqdm numpy scikit-learn
 - 数据量大（>10k）：可增至 32
 - 平局样本稀疏：减至 8-12
 
-### Q4: 联合训练时SAE和BR的损失权重如何调整？
+### Q4: 级联方案 vs 联合训练，如何选择？
 **A**:
-- 默认都是1.0，平衡训练
-- 若平局召回率低：增大 `--tie-loss-weight`（1.0 → 1.5）
-- 若胜负准确率低：增大 `--winner-loss-weight`（1.0 → 1.5）
+- **级联方案**（推荐）：性能最优，各模型专注单一任务，调优简单
+- **联合训练**：训练更快（只需2步），但需要精细调整损失权重和logit缩放
+
+### Q5: 如何导出预测结果用于提交？
+**A**: `eval_three_class_cascade.py` 目前仅做评估。需要修改代码保存预测概率：
+```python
+# 在 main() 函数中添加
+import pandas as pd
+probs = np.column_stack([
+    (1-tie_prob)*win_pred_probs[:, 0],  # P(A wins)
+    (1-tie_prob)*win_pred_probs[:, 1],  # P(B wins)
+    tie_prob                             # P(tie)
+])
+df = pd.DataFrame(probs, columns=['winner_model_a', 'winner_model_b', 'winner_tie'])
+df.to_csv('submission.csv', index=False)
+```
 
 ---
 
