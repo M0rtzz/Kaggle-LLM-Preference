@@ -189,6 +189,40 @@ python mlp_ranker/train_three_class_joint.py \
 
 ---
 
+### 🧪 Transformer 联合训练（实验）
+
+**文件**：`mlp_ranker/train_three_class_transformer.py`
+
+**默认超参（已内置，直接运行即可）**：
+- `--epochs 12`，`--lr 3e-4`，`--weight-decay 1e-2`
+- `--label-smoothing 0.05`，`--val-metric macro_f1`
+- `--transformer-layers 1`，`--transformer-dim 128`，`--transformer-ffn-dim 256`，`--transformer-dropout 0.3`
+- 学习率调度：Warmup(2 epoch) + Cosine
+
+**运行**：
+```bash
+python mlp_ranker/train_three_class_transformer.py \
+  --input dataset/train_embeddings.csv \
+  --checkpoint mlp_ranker/artifacts/sae_tie_split.pt
+```
+
+说明：该脚本联合训练 Transformer 胜负头 + SAE 线性平局头。为抑制过拟合，默认降低模型容量并增强正则；引入 Warmup+Cosine 调度与标签平滑。
+
+可选增强（默认关闭）：
+- 层级后处理阈值：`--tie-margin 0.15`（示例）
+  - 规则：若 `max(PA,PB) - PTie < margin` 判为平局；可显著提升 Tie 召回。
+- Focal Loss：`--loss focal --focal-gamma 1.5`（建议与 `--label-smoothing 0.0` 搭配）
+- Tie 头专用 Dropout：`--tie-dropout 0.2`（不设则与 Transformer dropout 一致）
+
+平局优先的参考命令：
+```bash
+python mlp_ranker/train_three_class_transformer.py \
+  --input dataset/train_embeddings.csv \
+  --checkpoint mlp_ranker/artifacts/sae_tie_split.pt \
+  --class-weight manual --manual-class-weights 0.95,0.95,1.6 \
+  --label-smoothing 0.0 --val-metric tie_f1 --tie-margin 0.15
+```
+
 ### 🔬 SAE稀疏自编码器方案（存放于 `mlp_ranker/sae_classify/`）
 
 **SAE平局/非平局特征分离** (`sae_tie_split.py`)
@@ -386,4 +420,3 @@ pip install pandas torch transformers tqdm numpy scikit-learn
 - [竞赛主页](https://kaggle.com/competitions/llm-classification-finetuning)
 - [Qwen3-Embedding 模型](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B)
 - [稀疏自编码器（SAE）原理](https://transformer-circuits.pub/2023/monosemantic-features)
-

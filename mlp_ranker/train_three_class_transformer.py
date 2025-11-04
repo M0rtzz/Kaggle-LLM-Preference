@@ -33,6 +33,7 @@ from torch import nn
 from torch.nn.utils import clip_grad_norm_
 from torch.utils.data import DataLoader, TensorDataset
 import torch.nn.functional as F
+from torch.optim.lr_scheduler import CosineAnnealingLR, LinearLR, SequentialLR
 
 from mlp_ranker.sae_classify.sae_linear_classifier import (
     apply_standardization,
@@ -109,8 +110,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--epochs",
         type=int,
-        default=20,
-        help="联合训练轮次",
+        default=12,
+        help="联合训练轮次（默认 12，抑制过拟合）",
     )
     parser.add_argument(
         "--batch-size",
@@ -121,14 +122,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--lr",
         type=float,
-        default=5e-4,
-        help="AdamW 学习率",
+        default=3e-4,
+        help="AdamW 学习率（默认 3e-4，更稳健）",
     )
     parser.add_argument(
         "--weight-decay",
         type=float,
-        default=1e-3,
-        help="AdamW 权重衰减",
+        default=1e-2,
+        help="AdamW 权重衰减（默认 1e-2，加强正则）",
     )
     parser.add_argument(
         "--grad-clip",
@@ -156,17 +157,36 @@ def parse_args() -> argparse.Namespace:
         help="manual模式下显式指定类别权重，格式示例：1.0,1.0,2.5（对应A/B/平局）",
     )
     parser.add_argument(
+        "--loss",
+        type=str,
+        default="ce",
+        choices=["ce", "focal"],
+        help="损失函数类型：ce=交叉熵（默认）、focal=Focal Loss",
+    )
+    parser.add_argument(
+        "--focal-gamma",
+        type=float,
+        default=1.5,
+        help="Focal Loss 的 gamma 系数（默认 1.5）",
+    )
+    parser.add_argument(
         "--label-smoothing",
         type=float,
-        default=0.0,
-        help="交叉熵的标签平滑系数，范围[0,1)",
+        default=0.05,
+        help="交叉熵的标签平滑系数，范围[0,1)（默认 0.05）",
     )
     parser.add_argument(
         "--val-metric",
         type=str,
-        default="acc",
+        default="macro_f1",
         choices=["acc", "macro_f1", "tie_f1"],
-        help="选择用于挑选最佳模型的验证指标",
+        help="选择用于挑选最佳模型的验证指标（默认 macro_f1）",
+    )
+    parser.add_argument(
+        "--tie-margin",
+        type=float,
+        default=0.0,
+        help="推断后处理：若 max(PA,PB)-PTie < margin 判为平局（默认 0 关闭）",
     )
     parser.add_argument(
         "--artifacts-dir",
@@ -184,8 +204,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--transformer-layers",
         type=int,
-        default=2,
-        help="Transformer encoder 层数",
+        default=1,
+        help="Transformer encoder 层数（默认 1，减小容量）",
     )
     parser.add_argument(
         "--transformer-heads",
@@ -196,20 +216,32 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--transformer-dim",
         type=int,
-        default=256,
-        help="Transformer 隐藏层维度",
+        default=128,
+        help="Transformer 隐藏层维度（默认 128）",
     )
     parser.add_argument(
         "--transformer-ffn-dim",
         type=int,
-        default=512,
-        help="Transformer FFN 维度",
+        default=256,
+        help="Transformer FFN 维度（默认 256）",
     )
     parser.add_argument(
         "--transformer-dropout",
         type=float,
-        default=0.1,
-        help="Transformer dropout 比例",
+        default=0.3,
+        help="Transformer/Tie-Head dropout 比例（默认 0.3）",
+    )
+    parser.add_argument(
+        "--tie-dropout",
+        type=float,
+        default=None,
+        help="平局线性头专用 dropout；默认 None 表示复用 transformer-dropout",
+    )
+    parser.add_argument(
+        "--warmup-epochs",
+        type=int,
+        default=2,
+        help="学习率线性预热轮数（默认 2）",
     )
     return parser.parse_args()
 
@@ -228,6 +260,43 @@ class JointDataLoaders:
     train: DataLoader
     val: Optional[DataLoader]
     test: DataLoader
+
+
+class FocalLossCE(nn.Module):
+    """多分类 Focal Loss（基于交叉熵）。
+
+    假设：
+    - 输入为未归一化的 logits，形状 [N, C]。
+    - 标签为整数类标 [N]。
+    - 可选按类权重 weight（形状 [C]）。
+
+    复杂度：
+    - 前向 O(N*C)，与标准交叉熵同阶。
+    """
+
+    def __init__(self, gamma: float = 1.5, weight: Optional[torch.Tensor] = None, reduction: str = "mean") -> None:
+        super().__init__()
+        self.gamma = gamma
+        self.weight = weight  # 期望为 device 上的 tensor 或 None
+        self.reduction = reduction
+
+    def forward(self, logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        log_probs = F.log_softmax(logits, dim=1)  # [N, C]
+        probs = torch.exp(log_probs)              # [N, C]
+        num_classes = logits.size(1)
+        target_oh = F.one_hot(target, num_classes=num_classes).to(dtype=log_probs.dtype)  # [N, C]
+        pt = (probs * target_oh).sum(dim=1).clamp_min(1e-8)  # [N]
+        logpt = (log_probs * target_oh).sum(dim=1)           # [N]
+        loss = - ((1.0 - pt) ** self.gamma) * logpt          # [N]
+        if self.weight is not None:
+            # 按样本对应类加权
+            alpha = self.weight.gather(0, target)
+            loss = loss * alpha
+        if self.reduction == "mean":
+            return loss.mean()
+        if self.reduction == "sum":
+            return loss.sum()
+        return loss
 
 
 class TransformerRanker(nn.Module):
@@ -366,6 +435,7 @@ class JointThreeClassModel(nn.Module):
         transformer_heads: int = 4,
         transformer_ffn_dim: int = 512,
         dropout: float = 0.1,
+        tie_dropout: Optional[float] = None,
     ):
         super().__init__()
         self.ranker = TransformerRanker(
@@ -377,6 +447,8 @@ class JointThreeClassModel(nn.Module):
             dropout=dropout,
         )
         self.tie_head = nn.Linear(tie_feature_dim, 1)
+        # 在平局线性头前增加 dropout，缓解过拟合；未指定时复用 transformer 的 dropout
+        self.tie_dropout = nn.Dropout(dropout if tie_dropout is None else tie_dropout)
 
         # 让胜负两个通道拥有独立可学习的尺度与偏置，初始保持对称
         self.win_scale = nn.Parameter(torch.tensor([1.0, -1.0], dtype=torch.float32))
@@ -403,7 +475,8 @@ class JointThreeClassModel(nn.Module):
         binary_logit = self.ranker(emb_a, emb_b).squeeze(1)
         win_logits = binary_logit.unsqueeze(1) * self.win_scale + self.win_bias
 
-        tie_raw = self.tie_head(tie_features).squeeze(1)
+        # 对平局特征应用 dropout 再线性映射
+        tie_raw = self.tie_head(self.tie_dropout(tie_features)).squeeze(1)
         tie_logit = tie_raw * self.tie_scale + self.tie_bias
 
         logits = torch.cat([win_logits, tie_logit.unsqueeze(1)], dim=1)
@@ -555,10 +628,25 @@ def evaluate_joint(
 def summarize_three_class(
     logits: torch.Tensor,
     labels: torch.Tensor,
+    tie_margin: float = 0.0,
 ) -> Dict[str, object]:
-    """汇总三分类整体与局部指标。"""
+    """汇总三分类整体与局部指标。
+
+    参数说明：
+    - logits: 模型输出的三类对数几率，[N, 3]。
+    - labels: 真实标签，[N]，取值0/1/2（A/B/Tie）。
+    - tie_margin: 层级后处理阈值，若 max(PA,PB)-PTie < margin 判为平局。
+    """
     probs = torch.softmax(logits, dim=1).cpu().numpy()
-    preds = probs.argmax(axis=1)
+    if tie_margin > 0:
+        pa_pb = probs[:, :2]
+        max_winner = pa_pb.max(axis=1)
+        tie_p = probs[:, 2]
+        preds = probs.argmax(axis=1)
+        force_tie = (max_winner - tie_p) < tie_margin
+        preds[force_tie] = 2
+    else:
+        preds = probs.argmax(axis=1)
     labels_np = labels.cpu().numpy()
 
     result: Dict[str, object] = {
@@ -760,6 +848,7 @@ def main() -> None:
         transformer_heads=args.transformer_heads,
         transformer_ffn_dim=args.transformer_ffn_dim,
         dropout=args.transformer_dropout,
+        tie_dropout=args.tie_dropout,
     )
     model.to(device)
 
@@ -770,15 +859,32 @@ def main() -> None:
     print(f"[模型] 可训练参数量: {trainable_params:,}")
     print(f"[模型] Transformer 层数: {args.transformer_layers}, 注意力头数: {args.transformer_heads}")
     print(f"[模型] 隐藏维度: {args.transformer_dim}, FFN维度: {args.transformer_ffn_dim}")
+    print(f"[正则] weight_decay={args.weight_decay}, dropout={args.transformer_dropout}, label_smoothing={args.label_smoothing}")
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
+    # 采用 Warmup + Cosine 学习率调度（epoch 粒度），默认 warmup 2 个 epoch
+    if args.warmup_epochs > 0 and args.warmup_epochs < args.epochs:
+        warmup_scheduler = LinearLR(optimizer, start_factor=0.1, total_iters=args.warmup_epochs)
+        cosine_scheduler = CosineAnnealingLR(optimizer, T_max=max(1, args.epochs - args.warmup_epochs))
+        scheduler = SequentialLR(optimizer, schedulers=[warmup_scheduler, cosine_scheduler], milestones=[args.warmup_epochs])
+        print(f"[调度] 使用 Warmup({args.warmup_epochs}) + Cosine(T_max={max(1, args.epochs - args.warmup_epochs)}) 调度器。")
+    else:
+        scheduler = CosineAnnealingLR(optimizer, T_max=args.epochs)
+        print(f"[调度] 使用 Cosine 调度器，T_max={args.epochs}。")
     if class_weights_np is not None:
         print(f"[损失] 使用类别权重 {class_weights_np.tolist()}")
         class_weights = torch.tensor(class_weights_np, dtype=torch.float32, device=device)
     else:
         class_weights = None
-    criterion = nn.CrossEntropyLoss(weight=class_weights, label_smoothing=args.label_smoothing)
+    # 定义损失函数：交叉熵 或 Focal Loss
+    if args.loss == "ce":
+        criterion = nn.CrossEntropyLoss(weight=class_weights, label_smoothing=args.label_smoothing)
+        print("[损失] 使用 CrossEntropyLoss，label_smoothing=%.3f" % args.label_smoothing)
+    else:
+        if args.label_smoothing and args.label_smoothing > 0:
+            print("[警告] focal loss 与 label_smoothing 并用不常见，将忽略 label_smoothing。")
+        criterion = FocalLossCE(gamma=args.focal_gamma, weight=class_weights, reduction="mean")
+        print(f"[损失] 使用 FocalLossCE，gamma={args.focal_gamma}")
 
     best_state = None
     best_val_acc = -1.0
@@ -811,6 +917,7 @@ def main() -> None:
             summary = summarize_three_class(
                 logits=val_metrics["logits"],
                 labels=val_metrics["labels"],
+                tie_margin=args.tie_margin,
             )
             val_macro_f1 = summary["macro_f1"]
             val_tie_f1 = summary["tie_metrics"]["f1"]
@@ -859,6 +966,7 @@ def main() -> None:
     three_metrics = summarize_three_class(
         logits=test_metrics["logits"],
         labels=test_metrics["labels"],
+        tie_margin=args.tie_margin,
     )
     print(
         "[测试] 三分类指标："
@@ -878,6 +986,8 @@ def main() -> None:
             three_metrics["non_tie_acc"], three_metrics["non_tie_f1"]
         )
     )
+    if args.tie_margin > 0:
+        print(f"[后处理] 应用了 tie_margin={args.tie_margin:.3f} 的层级判别。")
 
     artifacts_dir = Path(args.artifacts_dir).expanduser().resolve()
     joint_path = save_joint_artifacts(
