@@ -621,8 +621,12 @@ def main() -> None:
             )
             val_macro_f1 = summary["macro_f1"]
             val_tie_f1 = summary["tie_metrics"]["f1"]
+            # 新增：三个准确率
+            val_winlose_acc = float(summary.get("non_tie_acc", float("nan")))
+            val_tie_acc = float(summary["tie_metrics"]["recall"])  # 平局召回=平局判定准确率
             log_line += (
                 f", val_loss={val_loss:.4f}, val_acc={val_acc:.4f}, "
+                f"val_winlose_acc={val_winlose_acc:.4f}, val_tie_acc={val_tie_acc:.4f}, "
                 f"val_macro_f1={val_macro_f1:.4f}, val_tie_f1={val_tie_f1:.4f}"
             )
             if args.val_metric == "acc":
@@ -636,11 +640,15 @@ def main() -> None:
                 best_val_acc = val_acc
                 best_state = copy.deepcopy(model.state_dict())
                 best_epoch = epoch
+                best_winlose_acc = val_winlose_acc
+                best_tie_acc = val_tie_acc
         else:
             best_state = copy.deepcopy(model.state_dict())
             best_val_acc = float(train_acc)
             best_metric_value = float(train_acc)
             best_epoch = epoch
+            best_winlose_acc = float("nan")
+            best_tie_acc = float("nan")
 
         print(log_line)
         scheduler.step()
@@ -649,7 +657,8 @@ def main() -> None:
         model.load_state_dict(best_state)
         print(
             f"[训练] 选用 Epoch {best_epoch} 的最佳权重，"
-            f"验证Acc={best_val_acc:.4f}, val_{args.val_metric}={best_metric_value:.4f}"
+            f"验证Acc={best_val_acc:.4f}, val_{args.val_metric}={best_metric_value:.4f}, "
+            f"对应胜负分类准确率={best_winlose_acc:.4f}, 平局判定准确率={best_tie_acc:.4f}"
         )
 
     test_metrics = evaluate_joint(
@@ -666,6 +675,13 @@ def main() -> None:
     three_metrics = summarize_three_class(
         logits=test_metrics["logits"],
         labels=test_metrics["labels"],
+    )
+    # 新增：统一打印三个准确率
+    print(
+        "[测试] 三个准确率："
+        f"overall={three_metrics['acc']:.4f}, "
+        f"winlose(不含平局)={three_metrics.get('non_tie_acc', float('nan')):.4f}, "
+        f"tie={three_metrics['tie_metrics']['recall']:.4f}"
     )
     print(
         "[测试] 三分类指标："

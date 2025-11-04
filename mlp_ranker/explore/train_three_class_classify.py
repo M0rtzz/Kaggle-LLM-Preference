@@ -306,7 +306,14 @@ def train_one_epoch(
 
 
 @torch.no_grad()
-def evaluate(model: LightInteractionRanker, head: TernaryHead, loader: DataLoader, device: torch.device, epoch: int, label_smoothing: float = 0.0) -> BatchStat:
+def evaluate(
+    model: LightInteractionRanker,
+    head: TernaryHead,
+    loader: DataLoader,
+    device: torch.device,
+    epoch: int,
+    label_smoothing: float = 0.0,
+) -> Tuple[BatchStat, float, float]:
     """
     在验证集上评估，返回统计指标并输出混淆样例。
     """
@@ -336,14 +343,26 @@ def evaluate(model: LightInteractionRanker, head: TernaryHead, loader: DataLoade
             prob = F.softmax(logits, dim=-1)
             sample_log.append((labels[0].item(), prob[0].cpu().tolist()))
     mean_loss, accuracy, _, _, _ = stat.summarize()
-    print(f"[Eval  {epoch:02d}] loss={mean_loss:.4f} acc={accuracy:.3f}")
-    print("  验证集混淆矩阵(行=真实,列=预测):")
+    # 从混淆矩阵提取所需验证指标：
+    # - 总体准确率: 直接由 stat.summarize() 的 accuracy 给出
+    # - 胜负分类准确率（不考虑平局）: 仅统计真实标签为 0/1 的样本在 0/1 上的准确率
+    # - 平局判定准确率: 真实标签为 2 的样本被预测为 2 的比例
     confusion_cpu = confusion.detach().cpu()
+    total_winlose = confusion_cpu[0, :].sum() + confusion_cpu[1, :].sum()
+    correct_winlose = confusion_cpu[0, 0] + confusion_cpu[1, 1]
+    winlose_acc = (correct_winlose.float() / total_winlose.clamp_min(1).float()).item()
+    tie_total = confusion_cpu[2, :].sum()
+    tie_correct = confusion_cpu[2, 2]
+    tie_acc = (tie_correct.float() / tie_total.clamp_min(1).float()).item()
+
+    print(f"[Eval  {epoch:02d}] loss={mean_loss:.4f} acc={accuracy:.3f}")
+    print(f"  胜负分类准确率(不含平局)={winlose_acc:.3f}  平局判定准确率={tie_acc:.3f}")
+    print("  验证集混淆矩阵(行=真实,列=预测):")
     print(confusion_cpu.numpy())
     recalls = confusion_cpu.diag().float() / confusion_cpu.sum(dim=1).clamp_min(1).float()
     print("  类别召回:", recalls.tolist())
     print("  样例概率输出:", sample_log)
-    return stat
+    return stat, winlose_acc, tie_acc
 
 
 def run_training(args: argparse.Namespace) -> None:
@@ -390,6 +409,8 @@ def run_training(args: argparse.Namespace) -> None:
     elif args.lr_scheduler == "plateau":
         scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, factor=0.5, patience=args.scheduler_patience, verbose=True)
     best_acc = 0.0
+    best_winlose_acc = 0.0
+    best_tie_acc = 0.0
     for epoch in range(1, args.epochs + 1):
         train_stat = train_one_epoch(
             model,
@@ -410,7 +431,14 @@ def run_training(args: argparse.Namespace) -> None:
         current_lr = optimizer.param_groups[0]["lr"]
         print(f"[Train {epoch:02d}] loss={train_loss:.4f} acc={train_acc:.3f} lr={current_lr:.2e} "
               f"score_mean={train_score:.4f} bilin_mean={train_bilin:.4f} feat_mean={train_feat:.4f}")
-        eval_stat = evaluate(model, head, valid_loader, device, epoch, label_smoothing=args.label_smoothing)
+        eval_stat, winlose_acc, tie_acc = evaluate(
+            model,
+            head,
+            valid_loader,
+            device,
+            epoch,
+            label_smoothing=args.label_smoothing,
+        )
         eval_loss, eval_acc, _, _, _ = eval_stat.summarize()
         if scheduler is not None:
             if isinstance(scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
@@ -419,6 +447,8 @@ def run_training(args: argparse.Namespace) -> None:
                 scheduler.step()
         if eval_acc > best_acc:
             best_acc = eval_acc
+            best_winlose_acc = winlose_acc
+            best_tie_acc = tie_acc
             torch.save(
                 {
                     "model_state": model.state_dict(),
@@ -430,7 +460,10 @@ def run_training(args: argparse.Namespace) -> None:
                 args.output,
             )
             print(f"  => 精度提升，保存模型到 {args.output}")
-    print(f"训练完成，最佳验证精度 {best_acc:.3f}。")
+    print(
+        f"训练完成，最佳验证精度 {best_acc:.3f}，"
+        f"对应胜负分类准确率 {best_winlose_acc:.3f}，平局判定准确率 {best_tie_acc:.3f}。"
+    )
     show_prediction_samples(model, head, valid_loader, device)
 
 
@@ -458,11 +491,11 @@ def parse_args() -> argparse.Namespace:
     """
     解析命令行参数，支持完整训练与 toy 测试两种模式。
     """
-    # 获取脚本所在目录的父目录（项目根目录）
+    # 获取项目根目录（脚本的祖父目录）
     script_dir = Path(__file__).resolve().parent
-    project_root = script_dir.parent
+    project_root = script_dir.parent.parent
     default_input = project_root / "dataset" / "train_embeddings.csv"
-    default_output = script_dir / "light_ranker.pt"
+    default_output = project_root / "mlp_ranker/artifacts" / "light_ranker_three_class.pt"
 
     parser = argparse.ArgumentParser(description="训练轻量交互三分类模型")
     parser.add_argument("--input", type=str, default=str(default_input), help="嵌入 CSV 路径")

@@ -1309,7 +1309,7 @@ def evaluate(
     epoch: int,
     tie_threshold: float,
     symmetrize: bool = False,
-) -> BatchStat:
+) -> Tuple[BatchStat, float, float]:
     """在验证集上评估。"""
     model.eval()
     stat = BatchStat()
@@ -1351,7 +1351,16 @@ def evaluate(
 
     # 输出评估结果
     summary = stat.summarize()
+    # 计算胜负分类准确率与平局准确率
+    total_winlose = confusion[0, :].sum() + confusion[1, :].sum()
+    correct_winlose = confusion[0, 0] + confusion[1, 1]
+    winlose_acc = (correct_winlose.float() / total_winlose.clamp_min(1).float()).item()
+    tie_total = confusion[2, :].sum()
+    tie_correct = confusion[2, 2]
+    tie_acc = (tie_correct.float() / tie_total.clamp_min(1).float()).item()
+
     print(f"\n[Eval  {epoch:02d}] loss={summary['loss']:.4f} acc={summary['acc']:.3f}")
+    print(f"  胜负分类准确率(不含平局)={winlose_acc:.3f}  平局判定准确率={tie_acc:.3f}")
     # 打印关键损失组件（如有）
     if 'tie_loss' in summary or 'win_loss' in summary:
         t = summary.get('tie_loss', float('nan'))
@@ -1369,7 +1378,7 @@ def evaluate(
     total_n = int(confusion.sum().item())
     print(f"  平局占比: true={n_true_tie/max(total_n,1):.3f}, pred={n_pred_tie/max(total_n,1):.3f}")
 
-    return stat
+    return stat, winlose_acc, tie_acc
 
 
 def _auc_rank_based(scores: torch.Tensor, labels: torch.Tensor) -> float:
@@ -1605,6 +1614,8 @@ def run_training(args: argparse.Namespace) -> None:
 
     # 训练循环
     best_acc = 0.0
+    best_winlose_acc = 0.0
+    best_tie_acc = 0.0
     for epoch in range(1, args.epochs + 1):
         print(f"\n{'='*60}")
         print(f"Epoch {epoch}/{args.epochs}")
@@ -1648,7 +1659,7 @@ def run_training(args: argparse.Namespace) -> None:
                   f"win={train_summary.get('win_loss', float('nan')):.4f}")
 
         # 评估
-        eval_stat = evaluate(
+        eval_stat, winlose_acc_eval, tie_acc_eval = evaluate(
             model=model,
             criterion=criterion,
             loader=valid_loader,
@@ -1860,6 +1871,8 @@ def run_training(args: argparse.Namespace) -> None:
         metric_value = auc if args.early_stop_metric == 'auc' else eval_summary['acc']
         if metric_value > best_acc:
             best_acc = metric_value
+            best_winlose_acc = float(winlose_acc_eval)
+            best_tie_acc = float(tie_acc_eval)
             torch.save(
                 {
                     "model_state": model.state_dict(),
@@ -1873,16 +1886,19 @@ def run_training(args: argparse.Namespace) -> None:
             print(f"  => 最佳{args.early_stop_metric}提升到 {best_acc:.3f}，保存模型到 {args.output}")
 
     print(f"\n{'='*60}")
-    print(f"训练完成！最佳验证{args.early_stop_metric}: {best_acc:.3f}")
+    print(
+        f"训练完成！最佳验证{args.early_stop_metric}: {best_acc:.3f}，"
+        f"对应胜负分类准确率 {best_winlose_acc:.3f}，平局判定准确率 {best_tie_acc:.3f}。"
+    )
     print(f"{'='*60}\n")
 
 
 def parse_args() -> argparse.Namespace:
     """解析命令行参数。"""
     script_dir = Path(__file__).resolve().parent
-    project_root = script_dir.parent
+    project_root = script_dir.parent.parent
     default_input = project_root / "dataset" / "train_embeddings.csv"
-    default_output = script_dir / "light_ranker.pt"
+    default_output = project_root / "mlp_ranker" / "artifacts" / "light_ranker_two_header.pt"
 
     parser = argparse.ArgumentParser(description="训练双头排序模型（平局→胜负）")
 

@@ -29,7 +29,22 @@ from torch.utils.data import DataLoader, Dataset
 from torch.nn.utils import clip_grad_norm_
 
 # 复用特征构造
-from models import build_features
+def build_features(v1: torch.Tensor, v2: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    基于两条嵌入向量构造差分特征。
+
+    参数:
+        v1: 张量 [B, d]
+        v2: 张量 [B, d]
+    返回:
+        x: 拼接后的特征 [B, 3d]
+        delta: 差分向量 [B, d]
+    """
+    delta = v1 - v2
+    abs_delta = delta.abs()
+    hadamard = v1 * v2
+    x = torch.cat([delta, abs_delta, hadamard], dim=-1)
+    return x, delta
 
 
 # =====================
@@ -608,7 +623,7 @@ class WinnerNet(nn.Module):
         if self.normalize_inputs:
             v1 = F.normalize(v1, p=2, dim=-1)
             v2 = F.normalize(v2, p=2, dim=-1)
-        feat = build_features(v1, v2)
+        feat, _ = build_features(v1, v2)
         feat = self.feature_norm(feat)
         return self.mlp(feat)  # [B,2]
 
@@ -855,7 +870,7 @@ def evaluate(
     tie_temperature: float = 1.0,
     symmetrize: bool = False,
     tie_pos_weight: torch.Tensor | None = None,
-) -> BatchStat:
+) -> Tuple[BatchStat, float, float]:
     """在验证集评估两阶段模型。"""
     tie_net.eval()
     win_net.eval()
@@ -907,7 +922,16 @@ def evaluate(
             confusion[t.long(), p.long()] += 1
 
     summary = stat.summarize()
+    # 计算三个准确率：总体、胜负（不含平局）、平局判定
+    total_winlose = confusion[0, :].sum() + confusion[1, :].sum()
+    correct_winlose = confusion[0, 0] + confusion[1, 1]
+    winlose_acc = (correct_winlose.float() / total_winlose.clamp_min(1).float()).item()
+    tie_total = confusion[2, :].sum()
+    tie_correct = confusion[2, 2]
+    tie_acc = (tie_correct.float() / tie_total.clamp_min(1).float()).item()
+
     print(f"\n[Eval  {epoch:02d}] loss={summary['loss']:.4f} acc={summary['acc']:.3f}")
+    print(f"  胜负分类准确率(不含平局)={winlose_acc:.3f}  平局判定准确率={tie_acc:.3f}")
     print(f"  组件损失: tie={summary.get('tie_loss', float('nan')):.4f}, win={summary.get('win_loss', float('nan')):.4f}")
     print("  混淆矩阵(行=真实,列=预测):")
     print(confusion.cpu().numpy())
@@ -917,7 +941,7 @@ def evaluate(
     tie_rate_pred = n_pred_tie / max(int(confusion.sum().item()), 1)
     print(f"  平局占比: true={tie_rate_true:.3f}, pred={tie_rate_pred:.3f}")
 
-    return stat
+    return stat, winlose_acc, tie_acc
 
 
 def _auc_rank_based(scores: torch.Tensor, labels: torch.Tensor) -> float:
@@ -1095,6 +1119,8 @@ def run_training(args: argparse.Namespace) -> None:
         scheduler_win = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer_win, mode="min", factor=0.5, patience=args.scheduler_patience, verbose=True)
 
     best_metric = 0.0
+    best_winlose_acc = 0.0
+    best_tie_acc = 0.0
     for epoch in range(1, args.epochs + 1):
         print(f"\n{'='*60}")
         print(f"Epoch {epoch}/{args.epochs}")
@@ -1149,7 +1175,7 @@ def run_training(args: argparse.Namespace) -> None:
         else:
             print(f"[Train-Win {epoch:02d}] 跳过（Tie预热进行中: {args.tie_warmup_epochs} 轮）")
 
-        eval_stat = evaluate(
+        eval_stat, winlose_acc_eval, tie_acc_eval = evaluate(
             tie_net=tie_net,
             win_net=win_net,
             loader=valid_loader,
@@ -1370,6 +1396,8 @@ def run_training(args: argparse.Namespace) -> None:
         metric_value = auc if args.early_stop_metric == "auc" else eval_sum["acc"]
         if metric_value > best_metric:
             best_metric = metric_value
+            best_winlose_acc = float(winlose_acc_eval)
+            best_tie_acc = float(tie_acc_eval)
             torch.save(
                 {
                     "tie_state": tie_net.state_dict(),
@@ -1384,16 +1412,19 @@ def run_training(args: argparse.Namespace) -> None:
             print(f"  => 最佳{args.early_stop_metric}提升到 {best_metric:.3f}，保存模型到 {args.output}")
 
     print(f"\n{'='*60}")
-    print(f"训练完成！最佳验证{args.early_stop_metric}: {best_metric:.3f}")
+    print(
+        f"训练完成！最佳验证{args.early_stop_metric}: {best_metric:.3f}，"
+        f"对应胜负分类准确率 {best_winlose_acc:.3f}，平局判定准确率 {best_tie_acc:.3f}。"
+    )
     print(f"{'='*60}\n")
 
 
 def parse_args() -> argparse.Namespace:
     """解析命令行参数，与原脚本保持一致选项。"""
     script_dir = Path(__file__).resolve().parent
-    project_root = script_dir.parent
+    project_root = script_dir.parent.parent
     default_input = project_root / "dataset" / "train_embeddings.csv"
-    default_output = script_dir / "light_ranker_two_stage.pt"
+    default_output = project_root / "mlp_ranker" / "artifacts" / "light_ranker_two_stage.pt"
 
     parser = argparse.ArgumentParser(description="两阶段（先平局，再胜负）排序模型训练脚本")
 
