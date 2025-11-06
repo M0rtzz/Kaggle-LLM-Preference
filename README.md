@@ -64,6 +64,20 @@
 - ✅ 第二步：无平局二分类模型判定 A 赢/B 赢
 - 💡 **核心优势**：彻底避免梯度冲突，各模型专注单一任务，性能最优
 
+### 第八阶段：实验分析工具与可视化（提交 #65bb94c - #9d70c47）
+- 📊 准确率计算方式修改：引入更精细的评估指标
+- 🔬 实验输出格式优化：统一训练日志与评估报告格式
+- 📈 **新增全面实验套件**（`eval_three_class_cascade.py --run-experiments`）：
+  - ✅ 阈值扫描分析：测试不同平局阈值对整体准确率的影响
+  - ✅ ROC 曲线分析：绘制三类 ROC 曲线与 AUC 分数
+  - ✅ 精确率-召回率曲线：分析类别不平衡下的性能权衡
+  - ✅ 级联阶段性能分解：量化各阶段错误传播影响
+  - ✅ 置信度校准分析：使用 ECE 指标评估概率校准质量
+  - ✅ 混淆矩阵热力图：可视化分类混淆模式
+  - ✅ 置信度分段错误分析：分析不同置信度区间的错误率分布
+- 🎨 可视化输出：所有实验图表保存至 `mlp_ranker/experiment_results/`
+- 💡 **核心价值**：全方位诊断级联分类器性能，定位瓶颈环节，指导超参数调优
+
 ## 项目结构
 
 ```
@@ -83,12 +97,20 @@
 │   ├── sae_classify/          # SAE稀疏自编码器方案
 │   │   ├── sae_tie_split.py                   # SAE平局/非平局特征分离训练
 │   │   └── sae_linear_classifier.py           # SAE线性分类器训练
-│   ├── eval_three_class_cascade.py  # 🏆 当前最佳：级联三分类推理
+│   ├── experiment_results/    # 📊 实验可视化结果（使用 --run-experiments 生成）
+│   │   ├── threshold_sweep_metrics.png        # 阈值扫描性能曲线
+│   │   ├── roc_curves.png                     # ROC曲线与AUC分数
+│   │   ├── precision_recall_curves.png        # 精确率-召回率曲线
+│   │   ├── cascade_stage_performance.png      # 级联阶段性能分解
+│   │   ├── confidence_calibration.png         # 置信度校准图
+│   │   ├── confusion_matrix_heatmap.png       # 混淆矩阵热力图
+│   │   └── error_analysis_by_confidence.png   # 置信度分段错误分析
+│   ├── eval_three_class_cascade.py  # 🏆 当前最佳：级联三分类推理（含实验套件）
 │   ├── train_three_class_joint.py   # 联合训练SAE+BinaryRanker（备选方案）
 │   ├── train_three_class_transformer.py  # Transformer联合训练（实验方案）
 │   ├── diagnose_embeddings.py       # 嵌入质量诊断工具
 │   └── README.md                    # 详细技术文档
-├── process_embeddings.py      # embedding 生成脚本
+├── process_embedings.py      # embedding 生成脚本
 └── test_model.py              # 模型加载测试脚本
 ```
 
@@ -190,16 +212,37 @@ python mlp_ranker/explore/train_binary_no_tie.py \
 #### 推理阶段：级联三分类评估
 
 ```bash
+# 基础评估：计算准确率与混淆矩阵
 python mlp_ranker/eval_three_class_cascade.py \
   --input dataset/train_embeddings.csv \
   --sae-checkpoint mlp_ranker/artifacts/sae_tie_split.pt \
   --tie-linear mlp_ranker/artifacts/sae_linear_classifier_latest.npz \
   --winner-model mlp_ranker/artifacts/binary_no_tie_model.pt
+
+# 全面实验分析：生成7张诊断图表
+python mlp_ranker/eval_three_class_cascade.py \
+  --input dataset/train_embeddings.csv \
+  --sae-checkpoint mlp_ranker/artifacts/sae_tie_split.pt \
+  --tie-linear mlp_ranker/artifacts/sae_linear_classifier_latest.npz \
+  --winner-model mlp_ranker/artifacts/binary_no_tie_model.pt \
+  --run-experiments
 ```
 
 **可选参数**：
 - `--override-tie-threshold 0.5`：覆盖线性分类器的默认阈值
 - `--device cuda`：指定计算设备
+- `--run-experiments`：运行完整实验套件并生成可视化图表
+
+**实验套件说明**（使用 `--run-experiments` 启用）：
+1. **阈值扫描分析**：测试 0.1-0.9 范围内不同平局阈值对整体准确率、平局召回率的影响
+2. **ROC 曲线分析**：绘制三类 ROC 曲线与 AUC 分数，评估分类器判别能力
+3. **精确率-召回率曲线**：分析类别不平衡下的性能权衡
+4. **级联阶段性能分解**：量化平局判定阶段、胜负判定阶段的准确率与错误传播
+5. **置信度校准分析**：使用 Expected Calibration Error (ECE) 指标评估概率校准质量
+6. **混淆矩阵热力图**：可视化三类之间的混淆模式（支持原始计数与归一化视图）
+7. **置信度分段错误分析**：分析不同置信度区间（低/中/高）的错误率分布
+
+所有图表保存至 `mlp_ranker/experiment_results/` 目录，文件名见项目结构部分
 
 **优势总结**：
 - ✅ 完全解耦平局判定与胜负判定，无梯度冲突
@@ -423,15 +466,26 @@ python mlp_ranker/explore/train_binary_no_tie.py \
   --epochs 20 --batch-size 256
 ```
 
-#### 步骤4：级联推理评估
+#### 步骤4：级联推理评估与实验分析
 
 ```bash
+# 基础评估
 python mlp_ranker/eval_three_class_cascade.py \
   --input dataset/train_embeddings.csv \
   --sae-checkpoint mlp_ranker/artifacts/sae_tie_split.pt \
   --tie-linear mlp_ranker/artifacts/sae_linear_classifier_latest.npz \
   --winner-model mlp_ranker/artifacts/binary_no_tie_model.pt
+
+# 全面实验分析（推荐：生成7张诊断图表）
+python mlp_ranker/eval_three_class_cascade.py \
+  --input dataset/train_embeddings.csv \
+  --sae-checkpoint mlp_ranker/artifacts/sae_tie_split.pt \
+  --tie-linear mlp_ranker/artifacts/sae_linear_classifier_latest.npz \
+  --winner-model mlp_ranker/artifacts/binary_no_tie_model.pt \
+  --run-experiments
 ```
+
+**实验分析输出**：运行 `--run-experiments` 后会在 `mlp_ranker/experiment_results/` 目录生成7张图表，涵盖阈值扫描、ROC曲线、精确率-召回率、级联性能分解、置信度校准、混淆矩阵、错误分析等维度
 
 ### 备选方案：联合训练 SAE+BinaryRanker
 
@@ -506,6 +560,23 @@ probs = np.column_stack([
 df = pd.DataFrame(probs, columns=['winner_model_a', 'winner_model_b', 'winner_tie'])
 df.to_csv('submission.csv', index=False)
 ```
+
+### Q6: 实验套件生成的图表如何解读？
+**A**:
+- **threshold_sweep_metrics.png**：找到最优平局阈值（准确率峰值对应的阈值）
+- **roc_curves.png**：AUC越接近1.0，该类判别能力越强
+- **cascade_stage_performance.png**：识别性能瓶颈（平局判定 vs 胜负判定哪个阶段错误率更高）
+- **confidence_calibration.png**：理想情况下点应落在对角线上（预测概率 = 实际概率）
+- **confusion_matrix_heatmap.png**：识别最容易混淆的类别对
+- **error_analysis_by_confidence.png**：高置信度区间错误率应显著低于低置信度区间
+
+### Q7: 如何使用实验结果指导调优？
+**A**:
+1. **阈值扫描图显示最优阈值与当前阈值差异大** → 使用 `--override-tie-threshold` 调整
+2. **级联性能图显示平局判定阶段错误率高** → 重新训练SAE，增加 `--hidden-dim` 或 `--topk`
+3. **级联性能图显示胜负判定阶段错误率高** → 重新训练二分类模型，增加 `--epochs` 或降低 `--lr`
+4. **置信度校准图偏离对角线严重** → 添加温度缩放（需修改代码实现）
+5. **混淆矩阵显示特定类别对混淆严重** → 考虑类别加权或数据增强
 
 ---
 
