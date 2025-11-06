@@ -101,6 +101,68 @@ def calculate_multiclass_auc(labels, predictions_proba, n_classes=3):
     }
 
 
+def calculate_per_class_accuracy(labels, predictions, n_classes=3):
+    """
+    计算各类别的准确率（都用二分类方式，在所有样本上计算）
+    - A赢准确率：二分类准确率（是否为A赢）
+    - B赢准确率：二分类准确率（是否为B赢）
+    - 平局准确率：二分类准确率（是否为平局）
+
+    参数:
+        labels: 真实标签 [N] (0=A赢, 1=B赢, 2=平局)
+        predictions: 预测标签 [N]
+        n_classes: 类别数
+
+    返回:
+        per_class_acc: 各类别准确率 [acc_a, acc_b, acc_tie_binary]
+    """
+    per_class_acc = np.zeros(n_classes)
+
+    # A赢准确率：二分类准确率（是否为A赢）
+    a_binary_true = (labels == 0).astype(int)
+    a_binary_pred = (predictions == 0).astype(int)
+    per_class_acc[0] = np.sum(a_binary_true == a_binary_pred) / len(labels)
+
+    # B赢准确率：二分类准确率（是否为B赢）
+    b_binary_true = (labels == 1).astype(int)
+    b_binary_pred = (predictions == 1).astype(int)
+    per_class_acc[1] = np.sum(b_binary_true == b_binary_pred) / len(labels)
+
+    # 平局准确率：二分类准确率（是否为平局），使用所有样本
+    tie_binary_true = (labels == 2).astype(int)
+    tie_binary_pred = (predictions == 2).astype(int)
+    per_class_acc[2] = np.sum(tie_binary_true == tie_binary_pred) / len(labels)
+
+    return per_class_acc
+
+
+def calculate_binary_auc_per_class(labels, prob_matrix, n_classes=3):
+    """
+    为每个类别计算二分类AUC（该类别 vs 其他类别）
+
+    参数:
+        labels: 真实标签 [N]
+        prob_matrix: 预测概率矩阵 [N, n_classes]
+        n_classes: 类别数
+
+    返回:
+        binary_aucs: 每个类别的二分类AUC
+    """
+    binary_aucs = np.zeros(n_classes)
+
+    for i in range(n_classes):
+        binary_labels = (labels == i).astype(int)
+        if len(np.unique(binary_labels)) > 1:  # 确保有正负样本
+            try:
+                binary_aucs[i] = roc_auc_score(binary_labels, prob_matrix[:, i])
+            except Exception:
+                binary_aucs[i] = 0.0
+        else:
+            binary_aucs[i] = 0.0
+
+    return binary_aucs
+
+
 def evaluate_detailed_metrics(labels, final_pred, tie_prob, tie_pred, win_pred, cm, thr_used):
     """
     详细的级联三分类评估，包含各类统计指标和解读
@@ -118,34 +180,100 @@ def evaluate_detailed_metrics(labels, final_pred, tie_prob, tie_pred, win_pred, 
     print("="*80)
 
     # 1. 基础指标
-    acc = accuracy_score(labels, final_pred)
+    overall_acc = accuracy_score(labels, final_pred)
     print(f"\n📊 整体性能指标:")
     print(f"  总样本数: {len(labels):,}")
-    print(f"  准确率 (Accuracy): {acc:.4f} ({acc*100:.2f}%)")
+    print(f"  整体准确率 (Overall Accuracy): {overall_acc:.4f} ({overall_acc*100:.2f}%)")
 
     # 2. 各类别详细指标
     print(f"\n🎯 各类别性能详情:")
-    precision = precision_score(labels, final_pred, average=None, zero_division=0)
-    recall = recall_score(labels, final_pred, average=None, zero_division=0)
-    f1 = f1_score(labels, final_pred, average=None, zero_division=0)
+
+    per_class_acc = calculate_per_class_accuracy(labels, final_pred)
+
+    # 计算各类别的二分类精确率和召回率
+    # A赢
+    a_binary_true = (labels == 0).astype(int)
+    a_binary_pred = (final_pred == 0).astype(int)
+    a_tp = ((a_binary_true == 1) & (a_binary_pred == 1)).sum()
+    a_fp = ((a_binary_true == 0) & (a_binary_pred == 1)).sum()
+    a_fn = ((a_binary_true == 1) & (a_binary_pred == 0)).sum()
+    a_precision = a_tp / max(a_tp + a_fp, 1)
+    a_recall = a_tp / max(a_tp + a_fn, 1)
+    a_f1 = 2 * a_precision * a_recall / max(a_precision + a_recall, 1e-8)
+
+    # B赢
+    b_binary_true = (labels == 1).astype(int)
+    b_binary_pred = (final_pred == 1).astype(int)
+    b_tp = ((b_binary_true == 1) & (b_binary_pred == 1)).sum()
+    b_fp = ((b_binary_true == 0) & (b_binary_pred == 1)).sum()
+    b_fn = ((b_binary_true == 1) & (b_binary_pred == 0)).sum()
+    b_precision = b_tp / max(b_tp + b_fp, 1)
+    b_recall = b_tp / max(b_tp + b_fn, 1)
+    b_f1 = 2 * b_precision * b_recall / max(b_precision + b_recall, 1e-8)
 
     class_names = ['A赢', 'B赢', '平局']
-    for i, name in enumerate(class_names):
-        support = np.sum(labels == i)
-        print(f"  {name}:")
-        print(f"    精确率 (Precision): {precision[i]:.4f}")
-        print(f"    召回率 (Recall): {recall[i]:.4f}")
-        print(f"    F1分数: {f1[i]:.4f}")
-        print(f"    支持样本数: {support:,}")
 
-    # 3. 平均指标
+    # A赢
+    print(f"  A赢:")
+    print(f"    准确率 (Accuracy): {per_class_acc[0]:.4f}")
+    print(f"    精确率 (Precision): {a_precision:.4f}")
+    print(f"    召回率 (Recall): {a_recall:.4f}")
+    print(f"    F1分数: {a_f1:.4f}")
+    print(f"    支持样本数: {np.sum(labels == 0):,}")
+
+    # B赢
+    print(f"  B赢:")
+    print(f"    准确率 (Accuracy): {per_class_acc[1]:.4f}")
+    print(f"    精确率 (Precision): {b_precision:.4f}")
+    print(f"    召回率 (Recall): {b_recall:.4f}")
+    print(f"    F1分数: {b_f1:.4f}")
+    print(f"    支持样本数: {np.sum(labels == 1):,}")
+
+    # 平局（二分类方式）
+    tie_true = (labels == 2)
+    tie_pred = (final_pred == 2)
+    tie_tp = (tie_true & tie_pred).sum()
+    tie_fn = (tie_true & ~tie_pred).sum()
+    tie_fp = (~tie_true & tie_pred).sum()
+
+    if (tie_tp + tie_fn) > 0:
+        tie_recall = tie_tp / (tie_tp + tie_fn)
+    else:
+        tie_recall = 0.0
+
+    if (tie_tp + tie_fp) > 0:
+        tie_precision = tie_tp / (tie_tp + tie_fp)
+    else:
+        tie_precision = 0.0
+
+    print(f"  平局 (二分类：是否平局):")
+    print(f"    准确率 (Accuracy): {per_class_acc[2]:.4f}")
+    print(f"    精确率 (Precision): {tie_precision:.4f}")
+    print(f"    召回率 (Recall): {tie_recall:.4f}")
+    print(f"    F1分数: {2 * tie_precision * tie_recall / (tie_precision + tie_recall + 1e-8):.4f}")
+    print(f"    支持样本数: {np.sum(labels == 2):,}")
+
+    # 3. 平均指标（基于二分类指标的平均）
     print(f"\n📈 平均指标:")
-    print(f"  Macro Precision: {precision_score(labels, final_pred, average='macro', zero_division=0):.4f}")
-    print(f"  Macro Recall: {recall_score(labels, final_pred, average='macro', zero_division=0):.4f}")
-    print(f"  Macro F1: {f1_score(labels, final_pred, average='macro', zero_division=0):.4f}")
-    print(f"  Weighted Precision: {precision_score(labels, final_pred, average='weighted', zero_division=0):.4f}")
-    print(f"  Weighted Recall: {recall_score(labels, final_pred, average='weighted', zero_division=0):.4f}")
-    print(f"  Weighted F1: {f1_score(labels, final_pred, average='weighted', zero_division=0):.4f}")
+    macro_precision = (a_precision + b_precision + tie_precision) / 3.0
+    macro_recall = (a_recall + b_recall + tie_recall) / 3.0
+    tie_f1 = 2 * tie_precision * tie_recall / (tie_precision + tie_recall + 1e-8)
+    macro_f1 = (a_f1 + b_f1 + tie_f1) / 3.0
+    print(f"  Macro Precision: {macro_precision:.4f}")
+    print(f"  Macro Recall: {macro_recall:.4f}")
+    print(f"  Macro F1: {macro_f1:.4f}")
+
+    a_support = np.sum(labels == 0)
+    b_support = np.sum(labels == 1)
+    tie_support = np.sum(labels == 2)
+    total = a_support + b_support + tie_support
+
+    weighted_precision = (a_precision * a_support + b_precision * b_support + tie_precision * tie_support) / max(total, 1)
+    weighted_recall = (a_recall * a_support + b_recall * b_support + tie_recall * tie_support) / max(total, 1)
+    weighted_f1 = (a_f1 * a_support + b_f1 * b_support + tie_f1 * tie_support) / max(total, 1)
+    print(f"  Weighted Precision: {weighted_precision:.4f}")
+    print(f"  Weighted Recall: {weighted_recall:.4f}")
+    print(f"  Weighted F1: {weighted_f1:.4f}")
 
     # 4. 构建概率矩阵用于AUC计算
     print(f"\n📊 AUC分数:")
@@ -167,15 +295,18 @@ def evaluate_detailed_metrics(labels, final_pred, tie_prob, tie_pred, win_pred, 
     # 归一化概率矩阵
     prob_matrix = prob_matrix / prob_matrix.sum(axis=1, keepdims=True)
 
-    # 计算多类别AUC
+    # 计算多类别AUC和二分类AUC
     auc_results = calculate_multiclass_auc(labels, prob_matrix)
+    binary_aucs = calculate_binary_auc_per_class(labels, prob_matrix)
 
-    print(f"  Macro AUC: {auc_results['macro_auc']:.4f}")
-    print(f"  Micro AUC: {auc_results['micro_auc']:.4f}")
-    print(f"  Weighted AUC: {auc_results['weighted_auc']:.4f}")
-    print(f"  各类别AUC:")
+    print(f"  多分类AUC:")
+    print(f"    Macro AUC (一对多): {auc_results['macro_auc']:.4f}")
+    print(f"    Micro AUC (一对多): {auc_results['micro_auc']:.4f}")
+    print(f"    Weighted AUC (一对多): {auc_results['weighted_auc']:.4f}")
+
+    print(f"  各类别AUC (二分类：该类 vs 其他):")
     for i, name in enumerate(class_names):
-        print(f"    {name}: {auc_results['class_aucs'][i]:.4f}")
+        print(f"    {name}: {binary_aucs[i]:.4f}")
 
     # 5. 混淆矩阵分析
     print(f"\n🔍 混淆矩阵分析:")
@@ -207,35 +338,59 @@ def evaluate_detailed_metrics(labels, final_pred, tie_prob, tie_pred, win_pred, 
             print(f"    {true_label} → {pred_label}: {count:,} 次 ({pct:.1f}%)")
 
     # 7. 级联系统特定分析
-    print(f"\n🔗 级联系统分析:")
+    print(f"\n🔗 级联系统分析 (各类别详细性能):")
 
-    # 平局检测性能
-    true_tie = (labels == 2)
-    pred_tie = (final_pred == 2)
-    tie_correct = np.sum(true_tie & pred_tie)
-    tie_total = np.sum(true_tie)
-    tie_pred_total = np.sum(pred_tie)
-
-    if tie_total > 0:
-        tie_recall = tie_correct / tie_total
-        print(f"  平局检测召回率: {tie_recall:.4f} ({tie_correct}/{tie_total})")
-
-    if tie_pred_total > 0:
-        tie_precision = tie_correct / tie_pred_total
-        print(f"  平局检测精确率: {tie_precision:.4f} ({tie_correct}/{tie_pred_total})")
-
-    # 胜负分类性能 (仅在非平局样本上)
-    non_tie_samples = ~true_tie
+    # 胜负总体性能（在非平局样本上）
+    non_tie_samples = (labels != 2)
+    print(f"\n  胜负性能 (A赢+B赢 的非平局样本):")
     if np.sum(non_tie_samples) > 0:
         non_tie_pred_correct = np.sum((labels == final_pred) & non_tie_samples)
         winlose_acc = non_tie_pred_correct / np.sum(non_tie_samples)
-        print(f"  胜负分类准确率: {winlose_acc:.4f} (非平局样本)")
+        print(f"    准确率 (仅非平局样本): {winlose_acc:.4f} ({non_tie_pred_correct}/{np.sum(non_tie_samples)})")
+    else:
+        print(f"    准确率 (仅非平局样本): 无非平局样本")
+
+    # 对A赢类别的分析
+    true_a_win = (labels == 0)
+    pred_a_win = (final_pred == 0)
+    a_win_correct = np.sum(true_a_win & pred_a_win)
+    a_win_total = np.sum(true_a_win)
+
+    print(f"\n  A赢 性能统计:")
+    if a_win_total > 0:
+        a_win_recall = a_win_correct / a_win_total
+        print(f"    召回率 (Recall): {a_win_recall:.4f} ({a_win_correct}/{a_win_total})")
+        print(f"    准确率 (Accuracy): {per_class_acc[0]:.4f}")
+    else:
+        print(f"    无A赢样本")
+
+    # 对B赢类别的分析
+    true_b_win = (labels == 1)
+    pred_b_win = (final_pred == 1)
+    b_win_correct = np.sum(true_b_win & pred_b_win)
+    b_win_total = np.sum(true_b_win)
+
+    print(f"\n  B赢 性能统计:")
+    if b_win_total > 0:
+        b_win_recall = b_win_correct / b_win_total
+        print(f"    召回率 (Recall): {b_win_recall:.4f} ({b_win_correct}/{b_win_total})")
+        print(f"    准确率 (Accuracy): {per_class_acc[1]:.4f}")
+    else:
+        print(f"    无B赢样本")
+
+    # 平局二分类性能
+    print(f"\n  平局 性能统计 (二分类：是否平局):")
+    print(f"    准确率 (Accuracy): {per_class_acc[2]:.4f}")
+    print(f"    精确率 (Precision): {tie_precision:.4f}")
+    print(f"    召回率 (Recall): {tie_recall:.4f}")
 
     # 8. 阈值敏感性
     print(f"\n⚙️ 系统参数:")
     print(f"  平局检测阈值: {thr_used:.3f}")
-    print(f"  平局预测比例: {tie_pred.mean():.2%}")
-    print(f"  真实平局比例: {true_tie.mean():.2%}")
+    pred_tie_rate = (final_pred == 2).sum() / len(final_pred) if len(final_pred) > 0 else 0.0
+    true_tie_rate = (labels == 2).sum() / len(labels) if len(labels) > 0 else 0.0
+    print(f"  平局预测比例: {pred_tie_rate:.2%}")
+    print(f"  真实平局比例: {true_tie_rate:.2%}")
 
     # 9. 详细分类报告
     print(f"\n📄 详细分类报告:")

@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence, Tuple
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -1411,12 +1412,130 @@ def run_training(args: argparse.Namespace) -> None:
             )
             print(f"  => 最佳{args.early_stop_metric}提升到 {best_metric:.3f}，保存模型到 {args.output}")
 
-    print(f"\n{'='*60}")
-    print(
-        f"训练完成！最佳验证{args.early_stop_metric}: {best_metric:.3f}，"
-        f"对应胜负分类准确率 {best_winlose_acc:.3f}，平局判定准确率 {best_tie_acc:.3f}。"
+    # 在最佳模型上做完整评估
+    checkpoint = torch.load(args.output, map_location=device, weights_only=False)
+    tie_net.load_state_dict(checkpoint['tie_state'])
+    win_net.load_state_dict(checkpoint['win_state'])
+
+    tie_net.eval()
+    win_net.eval()
+    all_labels = []
+    all_preds = []
+    all_tie_scores = []
+    all_tie_labels = []
+    all_win_scores = []
+    all_win_labels_binary = []
+
+    with torch.no_grad():
+        for v1, v2, labels in valid_loader:
+            v1 = v1.to(device)
+            v2 = v2.to(device)
+            tie_logit = tie_net(v1, v2)
+            if args.symmetrize_eval:
+                tie_logit_ba = tie_net(v2, v1)
+                tie_logit = (tie_logit + tie_logit_ba) / 2.0
+
+            win_logits = win_net(v1, v2)
+            if args.symmetrize_eval:
+                win_logits_ba = win_net(v2, v1)
+                win_logits_ba_swapped = win_logits_ba[:, [1, 0]]
+                win_logits = (win_logits + win_logits_ba_swapped) / 2.0
+
+            pred = predict_two_stage(tie_logit, win_logits, args.tie_threshold, tie_temperature=args.tie_temperature)
+
+            all_labels.extend(labels.cpu().numpy())
+            all_preds.extend(pred.cpu().numpy())
+            all_tie_scores.extend(tie_logit.squeeze().cpu().numpy())
+            all_tie_labels.extend((labels == 2).cpu().numpy())
+            all_win_scores.extend((win_logits[:, 0] - win_logits[:, 1]).cpu().numpy())
+            all_win_labels_binary.extend((labels == 0).cpu().numpy())
+
+    all_labels = np.array(all_labels)
+    all_preds = np.array(all_preds)
+    all_tie_scores = np.array(all_tie_scores)
+    all_tie_labels = np.array(all_tie_labels)
+    all_win_scores = np.array(all_win_scores)
+    all_win_labels_binary = np.array(all_win_labels_binary)
+
+    # 计算详细指标
+    from sklearn.metrics import (
+        accuracy_score, precision_score, recall_score, roc_auc_score,
+        confusion_matrix as sklearn_cm
     )
-    print(f"{'='*60}\n")
+
+    # 整体准确率
+    overall_acc = accuracy_score(all_labels, all_preds)
+
+    # 各类别准确率（都用二分类方式，在所有样本上计算）
+    # A赢准确率：二分类准确率（是否为A赢）
+    a_binary_true = (all_labels == 0).astype(int)
+    a_binary_pred = (all_preds == 0).astype(int)
+    acc_a = (a_binary_true == a_binary_pred).sum() / len(all_labels)
+
+    # B赢准确率：二分类准确率（是否为B赢）
+    b_binary_true = (all_labels == 1).astype(int)
+    b_binary_pred = (all_preds == 1).astype(int)
+    acc_b = (b_binary_true == b_binary_pred).sum() / len(all_labels)
+
+    # 平局准确率：二分类准确率（是否为平局），使用所有样本
+    tie_binary_true = (all_labels == 2).astype(int)  # 真实是否平局
+    tie_binary_pred = (all_preds == 2).astype(int)   # 预测是否平局
+    acc_tie = (tie_binary_true == tie_binary_pred).sum() / len(all_labels)
+
+    # 胜负准确率：在非平局样本上的准确率
+    mask_non_tie = (all_labels != 2)
+    if mask_non_tie.sum() > 0:
+        acc_winlose = (all_labels[mask_non_tie] == all_preds[mask_non_tie]).sum() / mask_non_tie.sum()
+    else:
+        acc_winlose = 0.0
+
+    per_class_acc = np.array([acc_a, acc_b, acc_tie])
+
+    # 各类别精确率、召回率（二分类方式）
+    # A赢二分类精确率和召回率
+    a_tp = ((a_binary_true == 1) & (a_binary_pred == 1)).sum()
+    a_fp = ((a_binary_true == 0) & (a_binary_pred == 1)).sum()
+    a_fn = ((a_binary_true == 1) & (a_binary_pred == 0)).sum()
+    a_precision = a_tp / max(a_tp + a_fp, 1)
+    a_recall = a_tp / max(a_tp + a_fn, 1)
+
+    # B赢二分类精确率和召回率
+    b_tp = ((b_binary_true == 1) & (b_binary_pred == 1)).sum()
+    b_fp = ((b_binary_true == 0) & (b_binary_pred == 1)).sum()
+    b_fn = ((b_binary_true == 1) & (b_binary_pred == 0)).sum()
+    b_precision = b_tp / max(b_tp + b_fp, 1)
+    b_recall = b_tp / max(b_tp + b_fn, 1)
+
+    # 平局二分类精确率和召回率已在后面计算
+    precision = np.array([a_precision, b_precision, 0.0])  # 平局的会在后面覆盖
+    recall = np.array([a_recall, b_recall, 0.0])  # 平局的会在后面覆盖
+
+    # 各类别二分类AUC
+    cm = sklearn_cm(all_labels, all_preds, labels=[0, 1, 2])
+    prob_matrix = np.zeros((len(all_labels), 3))
+
+    # 构建概率矩阵用于AUC计算
+    prob_matrix[:, 2] = 1.0 / (1.0 + np.exp(-all_tie_scores))  # tie概率
+    non_tie_pred_mask = (all_preds != 2)
+    if non_tie_pred_mask.sum() > 0:
+        prob_matrix[non_tie_pred_mask, 0] = 1.0 / (1.0 + np.exp(-(all_win_scores[non_tie_pred_mask])))
+        prob_matrix[non_tie_pred_mask, 1] = 1.0 / (1.0 + np.exp(all_win_scores[non_tie_pred_mask]))
+
+    # 归一化
+    prob_sums = prob_matrix.sum(axis=1, keepdims=True)
+    prob_sums = np.where(prob_sums == 0, 1.0, prob_sums)  # 避免除以0
+    prob_matrix = prob_matrix / prob_sums
+
+    # 计算二分类AUC
+    binary_aucs = np.zeros(3)
+    for i in range(3):
+        binary_labels = (all_labels == i).astype(int)
+        if len(np.unique(binary_labels)) > 1:
+            try:
+                binary_aucs[i] = roc_auc_score(binary_labels, prob_matrix[:, i])
+            except:
+                binary_aucs[i] = np.nan
+
 
 
 def parse_args() -> argparse.Namespace:
@@ -1477,7 +1596,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--tie-th-grid-min", type=float, default=0.2, help="阈值搜索下界")
     parser.add_argument("--tie-th-grid-max", type=float, default=0.8, help="阈值搜索上界")
     parser.add_argument("--tie-th-grid-step", type=float, default=0.05, help="阈值搜索步长")
-    parser.add_argument("--auto-tie-threshold", type=str, default='none', choices=['none','rate','acc','macro_f1','binary_f1'], help="自动阈值策略：占比对齐/acc最大/macro-F1最大/二元F1最大")
+    parser.add_argument("--auto-tie-threshold", type=str, default='rate', choices=['none','rate','acc','macro_f1','binary_f1'], help="自动阈值策略：占比对齐/acc最大/macro-F1最大/二元F1最大")
     parser.add_argument("--print-threshold-suggestion", action="store_true", help="仅打印阈值建议而不强制采用（当auto为none时生效）")
     parser.add_argument("--tie-rate-tolerance", type=float, default=0.08, help="auto采用acc/macro/bin方案时，预测平局占比与真实占比的最大允许偏差；超出则回退占比对齐")
 
