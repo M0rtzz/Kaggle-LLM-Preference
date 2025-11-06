@@ -923,16 +923,23 @@ def evaluate(
             confusion[t.long(), p.long()] += 1
 
     summary = stat.summarize()
-    # 计算三个准确率：总体、胜负（不含平局）、平局判定
+    # 计算准确率：总体、胜负（不含平局）、平局二元（全量）与平局召回
     total_winlose = confusion[0, :].sum() + confusion[1, :].sum()
     correct_winlose = confusion[0, 0] + confusion[1, 1]
     winlose_acc = (correct_winlose.float() / total_winlose.clamp_min(1).float()).item()
+    # 平局二元准确率(全量)：把“是否平局”当作二分类，统计TP+TN
+    tn = (confusion[0, 0] + confusion[0, 1] + confusion[1, 0] + confusion[1, 1]).float()
+    tp = confusion[2, 2].float()
+    total_n = confusion.sum().clamp_min(1).float()
+    tie_binary_acc = float((tp + tn) / total_n)
+    # 平局召回（仅平局样本上）
     tie_total = confusion[2, :].sum()
     tie_correct = confusion[2, 2]
-    tie_acc = (tie_correct.float() / tie_total.clamp_min(1).float()).item()
+    tie_recall = (tie_correct.float() / tie_total.clamp_min(1).float()).item()
 
     print(f"\n[Eval  {epoch:02d}] loss={summary['loss']:.4f} acc={summary['acc']:.3f}")
-    print(f"  胜负分类准确率(不含平局)={winlose_acc:.3f}  平局判定准确率={tie_acc:.3f}")
+    print(f"  胜负分类准确率(不含平局)={winlose_acc:.3f}  平局二元准确率(全量)={tie_binary_acc:.3f}")
+    print(f"  平局召回(仅平局样本)={tie_recall:.3f}")
     print(f"  组件损失: tie={summary.get('tie_loss', float('nan')):.4f}, win={summary.get('win_loss', float('nan')):.4f}")
     print("  混淆矩阵(行=真实,列=预测):")
     print(confusion.cpu().numpy())
@@ -942,7 +949,7 @@ def evaluate(
     tie_rate_pred = n_pred_tie / max(int(confusion.sum().item()), 1)
     print(f"  平局占比: true={tie_rate_true:.3f}, pred={tie_rate_pred:.3f}")
 
-    return stat, winlose_acc, tie_acc
+    return stat, winlose_acc, tie_binary_acc
 
 
 def _auc_rank_based(scores: torch.Tensor, labels: torch.Tensor) -> float:
@@ -1535,6 +1542,50 @@ def run_training(args: argparse.Namespace) -> None:
                 binary_aucs[i] = roc_auc_score(binary_labels, prob_matrix[:, i])
             except:
                 binary_aucs[i] = np.nan
+
+    # 计算平局召回率（在真实平局样本上的召回率）
+    tie_true_mask = (all_labels == 2)
+    if tie_true_mask.sum() > 0:
+        tie_recall = (all_preds[tie_true_mask] == 2).sum() / tie_true_mask.sum()
+    else:
+        tie_recall = 0.0
+
+    # 计算平局预测准确率（在预测为平局的样本中，真实标签为平局的比例，即精确率）
+    tie_pred_mask = (all_preds == 2)
+    if tie_pred_mask.sum() > 0:
+        tie_precision = (all_labels[tie_pred_mask] == 2).sum() / tie_pred_mask.sum()
+    else:
+        tie_precision = 0.0
+
+    # ==================== 最终汇总输出 ====================
+    print("\n" + "=" * 80)
+    print("训练完成 - 最终评估结果（基于验证集的最佳模型）")
+    print("=" * 80)
+    print(f"\n【核心指标】")
+    print(f"  三分类准确率（Overall Accuracy）: {overall_acc:.4f}")
+    print(f"  平局预测准确率（Tie Precision）: {tie_precision:.4f}")
+    print(f"  平局预测召回率（Tie Recall）: {tie_recall:.4f}")
+    print(f"  胜负预测准确率（Win/Loss Accuracy）: {acc_winlose:.4f}")
+
+    print(f"\n【各类别详细指标】")
+    print(f"  A赢准确率: {acc_a:.4f} | 精确率: {a_precision:.4f} | 召回率: {a_recall:.4f} | AUC: {binary_aucs[0]:.4f}")
+    print(f"  B赢准确率: {acc_b:.4f} | 精确率: {b_precision:.4f} | 召回率: {b_recall:.4f} | AUC: {binary_aucs[1]:.4f}")
+    print(f"  平局准确率: {acc_tie:.4f} | 精确率: {tie_precision:.4f} | 召回率: {tie_recall:.4f} | AUC: {binary_aucs[2]:.4f}")
+
+    print(f"\n【混淆矩阵】")
+    print(f"       预测A  预测B  预测平局")
+    print(f"真A    {cm[0, 0]:5d}  {cm[0, 1]:5d}  {cm[0, 2]:7d}")
+    print(f"真B    {cm[1, 0]:5d}  {cm[1, 1]:5d}  {cm[1, 2]:7d}")
+    print(f"真平局  {cm[2, 0]:5d}  {cm[2, 1]:5d}  {cm[2, 2]:7d}")
+
+    print(f"\n【最佳检查点】")
+    print(f"  保存路径: {args.output}")
+    print(f"  轮次: {checkpoint['epoch']}")
+    print(f"  最佳{args.early_stop_metric}: {best_metric:.4f}")
+    print(f"  当时胜负准确率: {best_winlose_acc:.4f}")
+    print(f"  当时平局准确率: {best_tie_acc:.4f}")
+
+    print("\n" + "=" * 80)
 
 
 

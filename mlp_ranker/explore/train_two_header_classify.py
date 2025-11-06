@@ -18,7 +18,6 @@ import random
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence, Tuple
-import numpy as np
 
 import torch
 import torch.nn as nn
@@ -1352,21 +1351,25 @@ def evaluate(
 
     # 输出评估结果
     summary = stat.summarize()
-
-    # 计算胜负分类准确率（仅在非平局样本上）
+    # 计算胜负分类准确率（仅非平局）
     total_winlose = confusion[0, :].sum() + confusion[1, :].sum()
     correct_winlose = confusion[0, 0] + confusion[1, 1]
     winlose_acc = (correct_winlose.float() / total_winlose.clamp_min(1).float()).item()
-
-    # 计算平局二分类准确率（在所有样本上计算是否为平局）
-    # 正确预测为平局 + 正确预测为非平局
-    total_samples = confusion.sum()
-    tie_correct_as_tie = confusion[2, 2]  # 真平局预测为平局
-    non_tie_correct_as_non_tie = confusion[0, 0] + confusion[0, 1] + confusion[1, 0] + confusion[1, 1]  # 真非平局预测为非平局
-    tie_acc_binary = ((tie_correct_as_tie + non_tie_correct_as_non_tie).float() / total_samples.clamp_min(1).float()).item()
+    # 计算平局二元判定准确率（在全量样本上统计：平局/非平局）
+    # TN = 真实非平局(行0/1)且预测非平局(列0/1)
+    tn = (confusion[0, 0] + confusion[0, 1] + confusion[1, 0] + confusion[1, 1]).float()
+    # TP = 真实平局且预测平局
+    tp = confusion[2, 2].float()
+    total_n = confusion.sum().clamp_min(1).float()
+    tie_binary_acc = float((tp + tn) / total_n)
+    # 同时保留平局召回（仅供参考）
+    tie_total = confusion[2, :].sum()
+    tie_correct = confusion[2, 2]
+    tie_recall = (tie_correct.float() / tie_total.clamp_min(1).float()).item()
 
     print(f"\n[Eval  {epoch:02d}] loss={summary['loss']:.4f} acc={summary['acc']:.3f}")
-    print(f"  胜负分类准确率(不含平局)={winlose_acc:.3f}  平局二分类准确率(所有样本)={tie_acc_binary:.3f}")
+    print(f"  胜负分类准确率(不含平局)={winlose_acc:.3f}  平局二元准确率(全量)={tie_binary_acc:.3f}")
+    print(f"  平局召回(仅平局样本)={tie_recall:.3f}")
     # 打印关键损失组件（如有）
     if 'tie_loss' in summary or 'win_loss' in summary:
         t = summary.get('tie_loss', float('nan'))
@@ -1378,80 +1381,14 @@ def evaluate(
     confusion_cpu = confusion.cpu()
     print(confusion_cpu.numpy())
 
-    # 计算各类别的详细指标（二分类方式）
-    # 收集所有预测和标签
-    all_labels_list = []
-    all_predictions_list = []
-
-    for v1, v2, labels in loader:
-        v1 = v1.to(device)
-        v2 = v2.to(device)
-        labels = labels.to(device)
-
-        tie_logit, win_logits = model(v1, v2)
-        if symmetrize:
-            tie_logit_ba, win_logits_ba = model(v2, v1)
-            tie_logit = (tie_logit + tie_logit_ba) / 2.0
-            win_logits_ba_swapped = win_logits_ba[:, [1, 0]]
-            win_logits = (win_logits + win_logits_ba_swapped) / 2.0
-
-        pred = predict_two_head(tie_logit, win_logits, tie_threshold)
-        all_labels_list.extend(labels.cpu().numpy())
-        all_predictions_list.extend(pred.cpu().numpy())
-
-    all_labels = np.array(all_labels_list)
-    all_predictions = np.array(all_predictions_list)
-
-    # 计算每个类别的二分类性能指标
-    class_names = ["A赢", "B赢", "平局"]
-    per_class_accuracies = []
-    per_class_precisions = []
-    per_class_recalls = []
-    per_class_f1s = []
-
-    for class_idx in range(3):
-        # 二分类标签：当前类别 vs 其他类别
-        class_labels = (all_labels == class_idx).astype(int)
-        class_predictions = (all_predictions == class_idx).astype(int)
-
-        # 计算准确率 (TP + TN) / total
-        correct_predictions = np.sum(class_labels == class_predictions)
-        total_samples = len(all_labels)
-        accuracy = correct_predictions / total_samples if total_samples > 0 else 0.0
-
-        # 计算精确率 TP / (TP + FP)
-        tp = np.sum((class_predictions == 1) & (class_labels == 1))
-        fp = np.sum((class_predictions == 1) & (class_labels == 0))
-        precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
-
-        # 计算召回率 TP / (TP + FN)
-        fn = np.sum((class_predictions == 0) & (class_labels == 1))
-        recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
-
-        # 计算F1分数
-        f1 = 2 * precision * recall / (precision + recall) if (precision + recall) > 0 else 0.0
-
-        per_class_accuracies.append(accuracy)
-        per_class_precisions.append(precision)
-        per_class_recalls.append(recall)
-        per_class_f1s.append(f1)
-
-        print(f"  {class_names[class_idx]}: 准确率={accuracy:.4f}, 精确率={precision:.4f}, 召回率={recall:.4f}, F1={f1:.4f}, 支持样本数={np.sum(all_labels == class_idx)}")
-
-    # 各类别召回率（保持原有的混淆矩阵召回率作为参考）
+    # 各类别召回率
     recalls = confusion_cpu.diag().float() / confusion_cpu.sum(dim=1).clamp_min(1).float()
-    print(f"  类别召回(混淆矩阵): A赢={recalls[0]:.3f}, B赢={recalls[1]:.3f}, 平局={recalls[2]:.3f}")
+    print(f"  类别召回: A赢={recalls[0]:.3f}, B赢={recalls[1]:.3f}, 平局={recalls[2]:.3f}")
     total_n = int(confusion.sum().item())
     print(f"  平局占比: true={n_true_tie/max(total_n,1):.3f}, pred={n_pred_tie/max(total_n,1):.3f}")
 
-    # 计算宏平均指标
-    macro_accuracy = np.mean(per_class_accuracies)
-    macro_precision = np.mean(per_class_precisions)
-    macro_recall = np.mean(per_class_recalls)
-    macro_f1 = np.mean(per_class_f1s)
-    print(f"  宏平均: 准确率={macro_accuracy:.4f}, 精确率={macro_precision:.4f}, 召回率={macro_recall:.4f}, F1={macro_f1:.4f}")
-
-    return stat, winlose_acc, tie_acc_binary
+    # 返回平局二元准确率以供选择最优阈值等流程使用
+    return stat, winlose_acc, tie_binary_acc
 
 
 def _auc_rank_based(scores: torch.Tensor, labels: torch.Tensor) -> float:
@@ -1961,7 +1898,7 @@ def run_training(args: argparse.Namespace) -> None:
     print(f"\n{'='*60}")
     print(
         f"训练完成！最佳验证{args.early_stop_metric}: {best_acc:.3f}，"
-        f"对应胜负分类准确率 {best_winlose_acc:.3f}，平局判定准确率 {best_tie_acc:.3f}。"
+        f"对应胜负分类准确率 {best_winlose_acc:.3f}，平局二元准确率(全量) {best_tie_acc:.3f}。"
     )
     print(f"{'='*60}\n")
 
@@ -2015,7 +1952,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--tie-warmup-epochs", type=int, default=0, help="Tie头预热轮数（前N个epoch仅训练tie头，winner_weight=0）")
 
     # 推理参数
-    parser.add_argument("--tie-threshold", type=float, default=0.52, help="平局判定的概率阈值（sigmoid(tie_logit) ≥ 阈值 → 平局）")
+    parser.add_argument("--tie-threshold", type=float, default=0.3, help="平局判定的概率阈值（sigmoid(tie_logit) ≥ 阈值 → 平局）")
     parser.add_argument("--symmetrize-eval", action="store_true", help="验证时进行A/B对调集成以提升稳健性")
     parser.add_argument("--tune-threshold", action="store_true", help="在验证集上网格搜索最佳tie阈值")
     parser.add_argument("--tie-th-grid-min", type=float, default=0.2, help="阈值网格下界")
